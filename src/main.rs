@@ -1,0 +1,639 @@
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chatporter_service::workflow::{Action, Actor, Assignment, Status, apply};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
+use std::{env, time::Duration};
+use tower_http::{cors::CorsLayer, services::ServeDir};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct App {
+    db: PgPool,
+    http: reqwest::Client,
+    matrix: String,
+}
+struct Error(StatusCode, String);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Le service ne peut pas enregistrer cette opération. Réessayez avec le même envoi."
+                .into(),
+        )
+    }
+}
+fn bad(message: &str) -> Error {
+    Error(StatusCode::BAD_REQUEST, message.into())
+}
+fn conflict(message: &str) -> Error {
+    Error(StatusCode::CONFLICT, message.into())
+}
+
+async fn identity(app: &App, headers: &HeaderMap) -> Result<Actor, Error> {
+    let token = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            Error(
+                StatusCode::UNAUTHORIZED,
+                "Connectez-vous pour accéder aux demandes.".into(),
+            )
+        })?;
+    let response = app
+        .http
+        .get(format!("{}/_matrix/client/v3/account/whoami", app.matrix))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Le serveur de connexion est temporairement indisponible.".into(),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(Error(
+            StatusCode::UNAUTHORIZED,
+            "Votre session a expiré. Reconnectez-vous.".into(),
+        ));
+    }
+    let data: Value = response.json().await.map_err(|_| {
+        Error(
+            StatusCode::BAD_GATEWAY,
+            "Réponse de connexion invalide.".into(),
+        )
+    })?;
+    let id = data["user_id"]
+        .as_str()
+        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "Session invalide.".into()))?;
+    sqlx::query(
+        "INSERT INTO cp_users(mxid,name,role) VALUES($1,$1,'standard') ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await?;
+    let row = sqlx::query("SELECT name,role FROM cp_users WHERE mxid=$1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await?;
+    Ok(Actor {
+        id: id.into(),
+        name: row.get("name"),
+        role: row.get("role"),
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TransportData {
+    last_name: String,
+    first_name: String,
+    sex: String,
+    origin: String,
+    destination: String,
+    mode: String,
+    oxygen: bool,
+    oxygen_setting: String,
+    perfused: bool,
+    equipment: String,
+    notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    form_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    birth_date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    used_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ipp: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ins: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    timing: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    appointment_date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    appointment_time: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    protocol: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    practitioner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_location: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_location: Option<Value>,
+}
+impl TransportData {
+    fn validate(&self) -> Result<(), Error> {
+        if self.form_version.is_some_and(|v| v != 2) {
+            return Err(bad("Version du formulaire inconnue."));
+        }
+        if self.form_version == Some(2) {
+            let date = chrono::NaiveDate::parse_from_str(&self.birth_date, "%d/%m/%Y")
+                .map_err(|_| bad("Date de naissance invalide : utilisez JJ/MM/AAAA."))?;
+            if date > chrono::Utc::now().date_naive() {
+                return Err(bad("La date de naissance ne peut pas être future."));
+            }
+            if self.destination.trim().is_empty() {
+                return Err(bad("La destination est obligatoire."));
+            }
+            if !matches!(self.timing.as_str(), "immediate" | "scheduled") {
+                return Err(bad("Choisissez le type de demande."));
+            }
+            if self.timing == "scheduled" {
+                chrono::NaiveDate::parse_from_str(&self.appointment_date, "%Y-%m-%d")
+                    .map_err(|_| bad("Date du rendez-vous invalide."))?;
+                chrono::NaiveTime::parse_from_str(&self.appointment_time, "%H:%M")
+                    .map_err(|_| bad("Heure du rendez-vous invalide."))?;
+            } else if !self.appointment_date.is_empty() || !self.appointment_time.is_empty() {
+                return Err(bad("Un transport immédiat ne contient pas de rendez-vous."));
+            }
+        }
+        for value in [
+            &self.birth_date,
+            &self.used_name,
+            &self.ipp,
+            &self.ins,
+            &self.timing,
+            &self.appointment_date,
+            &self.appointment_time,
+            &self.practitioner,
+        ] {
+            if value.len() > 1000 {
+                return Err(bad("Un champ d’identité ou d’horaire est trop long."));
+            }
+        }
+        if self.protocol.len() > 4000 {
+            return Err(bad("Le protocole dépasse 4 000 caractères."));
+        }
+        let locations: Vec<Value> = serde_json::from_str(include_str!("transport_locations.json"))
+            .expect("valid location reference");
+        for (location, label) in [
+            (&self.origin_location, &self.origin),
+            (&self.destination_location, &self.destination),
+        ] {
+            if let Some(location) = location
+                && (!locations.contains(location)
+                    || location["full_name"].as_str() != Some(label.as_str()))
+            {
+                return Err(bad(
+                    "La localisation sélectionnée ne correspond pas au référentiel fourni.",
+                ));
+            }
+        }
+        for value in [&self.last_name, &self.first_name, &self.sex, &self.origin] {
+            if value.trim().is_empty() || value.len() > 250 {
+                return Err(bad(
+                    "Nom, prénom, sexe et localisation sont obligatoires (250 caractères maximum).",
+                ));
+            }
+        }
+        if !matches!(
+            self.mode.as_str(),
+            "marche" | "brancard" | "fauteuil" | "lit"
+        ) {
+            return Err(bad("Choisissez un mode de transport."));
+        }
+        if self.oxygen && self.oxygen_setting.trim().is_empty() {
+            return Err(bad("Renseignez le réglage d’oxygène prescrit."));
+        }
+        if [
+            &self.destination,
+            &self.oxygen_setting,
+            &self.equipment,
+            &self.notes,
+        ]
+        .iter()
+        .any(|v| v.len() > 4000)
+        {
+            return Err(bad("Un champ dépasse 4 000 caractères."));
+        }
+        Ok(())
+    }
+}
+fn row_json(row: &sqlx::postgres::PgRow) -> Value {
+    json!({"id":row.get::<Uuid,_>("id"),"reference":row.get::<String,_>("reference"),"request_number":row.get::<i64,_>("request_number"),"creator":row.get::<String,_>("creator"),"data":row.get::<Value,_>("data"),"assignment":row.get::<Value,_>("assignment"),"version":row.get::<i64,_>("version"),"created_at":row.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),"updated_at":row.get::<chrono::DateTime<chrono::Utc>,_>("updated_at"),"assignee_name":row.get::<Option<String>,_>("assignee_name")})
+}
+const REFERENCE_SQL: &str = "'BR-HpC-' || lpad(r.request_number::text, GREATEST(3, length(r.request_number::text)), '0') || '-' || to_char(r.created_at AT TIME ZONE 'Europe/Paris', 'DD-MM-YYYY')";
+fn select_requests() -> String {
+    format!(
+        "SELECT r.*,u.name as assignee_name,{REFERENCE_SQL} AS reference FROM cp_requests r LEFT JOIN cp_users u ON u.mxid=r.assignment->>'assignee'"
+    )
+}
+async fn detail(app: &App, id: Uuid) -> Result<Value, Error> {
+    // Keep the displayed state and its history in one consistent database snapshot.
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(&format!("{} WHERE r.id=$1", select_requests()))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
+    let events=sqlx::query("SELECT id,actor,actor_name,kind,content,created_at FROM cp_events WHERE request_id=$1 ORDER BY id").bind(id).fetch_all(&mut *tx).await?;
+    let mut value = row_json(&row);
+    value["events"]=json!(events.iter().map(|r|json!({"id":r.get::<i64,_>("id"),"actor":r.get::<String,_>("actor"),"actor_name":r.get::<String,_>("actor_name"),"kind":r.get::<String,_>("kind"),"content":r.get::<Value,_>("content"),"created_at":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect::<Vec<_>>());
+    tx.commit().await?;
+    Ok(value)
+}
+async fn event(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    actor: &Actor,
+    kind: &str,
+    content: Value,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO cp_events(request_id,actor,actor_name,kind,content) VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(id)
+    .bind(&actor.id)
+    .bind(&actor.name)
+    .bind(kind)
+    .bind(content)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+fn fingerprint<T: Serialize>(input: &T) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(input).expect("serializable input"))
+    )
+}
+async fn operation(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    op: Uuid,
+    fp: &str,
+) -> Result<Option<Uuid>, Error> {
+    // Serialize every operation with the same key, including retries of creation.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("{}:{op}", actor.id))
+        .execute(&mut **tx)
+        .await?;
+    let previous = sqlx::query(
+        "SELECT fingerprint,request_id FROM cp_operations WHERE actor=$1 AND operation_id=$2",
+    )
+    .bind(&actor.id)
+    .bind(op)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = previous {
+        if row.get::<String, _>("fingerprint") != fp {
+            return Err(conflict(
+                "Cet identifiant d’envoi a déjà été utilisé pour une autre opération.",
+            ));
+        }
+        return Ok(Some(row.get("request_id")));
+    }
+    Ok(None)
+}
+async fn save_operation(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    op: Uuid,
+    fp: &str,
+    id: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO cp_operations(actor,operation_id,fingerprint,request_id) VALUES($1,$2,$3,$4)",
+    )
+    .bind(&actor.id)
+    .bind(op)
+    .bind(fp)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    Ok(Json(
+        json!({"id":actor.id,"name":actor.name,"role":actor.role,"manage":actor.manager(),"regulate":actor.regulator()}),
+    ))
+}
+#[derive(Deserialize)]
+struct Listing {
+    status: Option<String>,
+    q: Option<String>,
+    offset: Option<i64>,
+}
+async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Listing>,
+) -> Result<Json<Value>, Error> {
+    identity(&app, &headers).await?;
+    let status = query.status.unwrap_or_else(|| "waiting".into());
+    if !matches!(
+        status.as_str(),
+        "waiting" | "in_progress" | "instruction" | "archived"
+    ) {
+        return Err(bad("État inconnu."));
+    }
+    let search = format!(
+        "%{}%",
+        query
+            .q
+            .unwrap_or_default()
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let offset = query.offset.unwrap_or(0).max(0);
+    let rows=sqlx::query(&format!("SELECT * FROM ({}) AS r WHERE r.assignment->>'status'=$1 AND (r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2 OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2 OR r.id::text ILIKE $2 OR r.reference ILIKE $2) ORDER BY r.created_at DESC,r.id LIMIT 101 OFFSET $3", select_requests())).bind(&status).bind(search).bind(offset).fetch_all(&app.db).await?;
+    let counts=sqlx::query("SELECT assignment->>'status' AS status,count(*) AS count FROM cp_requests GROUP BY assignment->>'status'").fetch_all(&app.db).await?;
+    let counts: serde_json::Map<String, Value> = counts
+        .iter()
+        .map(|r| (r.get("status"), json!(r.get::<i64, _>("count"))))
+        .collect();
+    Ok(Json(
+        json!({"items":rows.iter().take(100).map(row_json).collect::<Vec<_>>(),"more":rows.len()>100,"counts":counts}),
+    ))
+}
+async fn get_detail(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, Error> {
+    identity(&app, &headers).await?;
+    Ok(Json(detail(&app, id).await?))
+}
+#[derive(Deserialize, Serialize)]
+struct Create {
+    operation_id: Uuid,
+    data: TransportData,
+}
+async fn create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<Create>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    input.data.validate()?;
+    let fp = fingerprint(&input);
+    let mut tx = app.db.begin().await?;
+    if let Some(id) = operation(&mut tx, &actor, input.operation_id, &fp).await? {
+        tx.commit().await?;
+        return Ok(Json(detail(&app, id).await?));
+    }
+    let id = Uuid::new_v4();
+    let assignment = Assignment {
+        status: Status::Waiting,
+        assignee: None,
+        reason: None,
+    };
+    sqlx::query("INSERT INTO cp_requests(id,creator,data,assignment) VALUES($1,$2,$3,$4)")
+        .bind(id)
+        .bind(&actor.id)
+        .bind(json!(input.data))
+        .bind(json!(assignment))
+        .execute(&mut *tx)
+        .await?;
+    event(
+        &mut tx,
+        id,
+        &actor,
+        "created",
+        json!({"assignment":assignment}),
+    )
+    .await?;
+    save_operation(&mut tx, &actor, input.operation_id, &fp, id).await?;
+    tx.commit().await?;
+    Ok(Json(detail(&app, id).await?))
+}
+#[derive(Deserialize, Serialize)]
+struct Mutation {
+    operation_id: Uuid,
+    expected_version: i64,
+    action: Action,
+}
+async fn mutate(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Mutation>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    let fp = fingerprint(&json!({"request":id,"input":input}));
+    let mut tx = app.db.begin().await?;
+    if let Some(previous) = operation(&mut tx, &actor, input.operation_id, &fp).await? {
+        tx.commit().await?;
+        return Ok(Json(detail(&app, previous).await?));
+    }
+    let row = sqlx::query("SELECT assignment,version FROM cp_requests WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
+    let current: Assignment = serde_json::from_value(row.get("assignment"))
+        .map_err(|_| bad("État de demande invalide."))?;
+    if row.get::<i64, _>("version") != input.expected_version {
+        return Err(conflict(
+            if matches!(input.action, Action::Assign) && current.assignee.is_some() {
+                "Cette demande est déjà affectée. Actualisez son détail."
+            } else {
+                "La demande a changé depuis votre dernière consultation. Actualisez avant de réessayer."
+            },
+        ));
+    }
+    let next = apply(&current, &actor, &input.action).map_err(conflict)?;
+    sqlx::query(
+        "UPDATE cp_requests SET assignment=$2,version=version+1,updated_at=now() WHERE id=$1",
+    )
+    .bind(id)
+    .bind(json!(next))
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        id,
+        &actor,
+        "transition",
+        json!({"action":input.action,"before":current,"after":next}),
+    )
+    .await?;
+    save_operation(&mut tx, &actor, input.operation_id, &fp, id).await?;
+    tx.commit().await?;
+    Ok(Json(detail(&app, id).await?))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Message {
+    operation_id: Uuid,
+    text: String,
+}
+async fn message(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Message>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    if input.text.trim().is_empty() || input.text.len() > 8000 {
+        return Err(bad("Écrivez un message de 1 à 8 000 caractères."));
+    }
+    let fp = fingerprint(&json!({"request":id,"message":input}));
+    let mut tx = app.db.begin().await?;
+    if let Some(previous) = operation(&mut tx, &actor, input.operation_id, &fp).await? {
+        tx.commit().await?;
+        return Ok(Json(detail(&app, previous).await?));
+    }
+    let row = sqlx::query("SELECT assignment FROM cp_requests WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
+    let current: Assignment =
+        serde_json::from_value(row.get("assignment")).map_err(|_| bad("État invalide."))?;
+    if current.status == Status::Archived {
+        return Err(conflict(
+            "Cette demande est archivée. Cette demande est archivée : ses échanges sont en lecture seule.",
+        ));
+    }
+    event(
+        &mut tx,
+        id,
+        &actor,
+        "message",
+        json!({"text":input.text.trim()}),
+    )
+    .await?;
+    save_operation(&mut tx, &actor, input.operation_id, &fp, id).await?;
+    tx.commit().await?;
+    Ok(Json(detail(&app, id).await?))
+}
+
+// The threaded Vodozemac Web build requires an isolated browser context.
+async fn isolation_headers(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert("cache-control", "no-cache".parse().unwrap());
+    response
+        .headers_mut()
+        .insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+    response.headers_mut().insert(
+        "cross-origin-embedder-policy",
+        "require-corp".parse().unwrap(),
+    );
+    response
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db_url = env::var("CHATPORTER_DATABASE_URL")?;
+    let matrix = env::var("CHATPORTER_MATRIX_URL")?;
+    let port: u16 = env::var("CHATPORTER_PORT")
+        .unwrap_or_else(|_| "8092".into())
+        .parse()?;
+    if port == 8088 {
+        return Err("L’instance utilisateur 8088 est exclue".into());
+    }
+    let db = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&db_url)
+        .await?;
+    // Only this isolated service's schema is migrated, never HporterChat's database.
+    sqlx::migrate!("./migrations").run(&db).await?;
+    let app = App {
+        db,
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?,
+        matrix: matrix.trim_end_matches('/').into(),
+    };
+    let origin = env::var("CHATPORTER_WEB_ORIGIN")
+        .unwrap_or_else(|_| "http://127.0.0.1:8090".into())
+        .parse::<axum::http::HeaderValue>()?;
+    let routes = Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"application":"ChatPorter","environment":"recette"})) }),
+        )
+        .route("/api/me", get(me))
+        .route("/api/requests", get(list).post(create))
+        .route("/api/requests/{id}", get(get_detail))
+        .route("/api/requests/{id}/actions", post(mutate))
+        .route("/api/requests/{id}/messages", post(message))
+        .with_state(app)
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(origin)
+                .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+                .allow_headers([
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::header::AUTHORIZATION,
+                ]),
+        )
+        .fallback_service(ServeDir::new(
+            env::var("CHATPORTER_WEB_DIR").unwrap_or_else(|_| "../03-application/build/web".into()),
+        ))
+        .layer(axum::middleware::map_response(isolation_headers));
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    eprintln!("ChatPorter recette : http://127.0.0.1:{port} ; aucune donnée réelle");
+    axum::serve(listener, routes).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+    fn data() -> TransportData {
+        serde_json::from_value(json!({"last_name":"FICTIF", "first_name":"Alex", "sex":"F", "origin":"Départ", "destination":"Arrivée", "mode":"brancard", "oxygen":false,"oxygen_setting":"", "perfused":false,"equipment":"","notes":"","form_version":2,"birth_date":"29/02/2024","timing":"immediate"})).unwrap()
+    }
+    #[test]
+    fn calendar_and_scheduling() {
+        let mut d = data();
+        assert!(d.validate().is_ok());
+        d.birth_date = "29/02/2023".into();
+        assert!(d.validate().is_err());
+        d.birth_date = "01/01/2999".into();
+        assert!(d.validate().is_err());
+        d.birth_date = "24/03/1975".into();
+        d.timing = "scheduled".into();
+        assert!(d.validate().is_err());
+        d.appointment_date = "2026-10-13".into();
+        d.appointment_time = "14:30".into();
+        assert!(d.validate().is_ok());
+        d.appointment_time = "25:30".into();
+        assert!(d.validate().is_err());
+    }
+    #[test]
+    fn location_integrity_and_legacy() {
+        let mut d = data();
+        let places: Vec<Value> =
+            serde_json::from_str(include_str!("transport_locations.json")).unwrap();
+        d.origin = places[0]["full_name"].as_str().unwrap().into();
+        d.origin_location = Some(places[0].clone());
+        assert!(d.validate().is_ok());
+        d.origin_location.as_mut().unwrap()["floor"] = json!("Inventé");
+        assert!(d.validate().is_err());
+        d.origin_location = None;
+        d.form_version = None;
+        d.birth_date = String::new();
+        d.timing = String::new();
+        d.destination = String::new();
+        assert!(d.validate().is_ok());
+        let serialized = serde_json::to_value(&d).unwrap();
+        assert!(serialized.get("form_version").is_none());
+        assert!(serialized.get("birth_date").is_none());
+        assert!(serialized.get("origin_location").is_none());
+        assert_eq!(serialized.as_object().unwrap().len(), 11);
+    }
+}
