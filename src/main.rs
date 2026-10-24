@@ -19,6 +19,8 @@ struct App {
     db: PgPool,
     http: reqwest::Client,
     matrix: String,
+    directory_server: Option<String>,
+    contacts_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 struct Error(StatusCode, String);
 impl IntoResponse for Error {
@@ -96,6 +98,202 @@ async fn identity(app: &App, headers: &HeaderMap) -> Result<Actor, Error> {
         name: row.get("name"),
         role: row.get("role"),
     })
+}
+
+#[derive(Deserialize)]
+struct DirectoryQuery {
+    q: String,
+    limit: Option<usize>,
+}
+async fn directory(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<DirectoryQuery>,
+) -> Result<Json<chatporter_service::directory::DirectoryResults>, Error> {
+    let actor = identity(&app, &headers).await?;
+    let server = app
+        .directory_server
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "L’annuaire de l’établissement n’est pas configuré.".into(),
+            )
+        })?;
+    if actor
+        .id
+        .strip_prefix('@')
+        .and_then(|id| id.split_once(':'))
+        .map(|(_, domain)| domain)
+        != Some(server)
+    {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Cet annuaire est réservé aux comptes de l’établissement.".into(),
+        ));
+    }
+    let term = query.q.trim();
+    if term.is_empty() || term.chars().count() > 100 {
+        return Err(bad(
+            "Saisissez un nom ou identifiant de 1 à 100 caractères.",
+        ));
+    }
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=200).contains(&limit) {
+        return Err(bad("Limite de recherche invalide."));
+    }
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "Session invalide.".into()))?;
+    let response = app
+        .http
+        .post(format!(
+            "{}/_matrix/client/v3/user_directory/search",
+            app.matrix
+        ))
+        .bearer_auth(token)
+        .json(&json!({"search_term":term,"limit":1000}))
+        .send()
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "L’annuaire est temporairement indisponible.".into(),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "La recherche dans l’annuaire a échoué. Réessayez.".into(),
+        ));
+    }
+    #[derive(Deserialize)]
+    struct MatrixDirectory {
+        results: Vec<chatporter_service::directory::DirectoryUser>,
+        limited: bool,
+    }
+    let data: MatrixDirectory = response.json().await.map_err(|_| {
+        Error(
+            StatusCode::BAD_GATEWAY,
+            "Réponse de l’annuaire invalide.".into(),
+        )
+    })?;
+    Ok(Json(chatporter_service::directory::restrict(
+        data.results,
+        server,
+        &actor.id,
+        limit,
+        data.limited,
+    )))
+}
+
+fn contact_url(app: &App, owner: &str) -> Result<reqwest::Url, Error> {
+    let mut url =
+        reqwest::Url::parse(&app.matrix).map_err(|_| bad("Configuration Matrix invalide."))?;
+    url.path_segments_mut()
+        .map_err(|_| bad("Configuration Matrix invalide."))?
+        .clear()
+        .extend([
+            "_matrix",
+            "client",
+            "v3",
+            "user",
+            owner,
+            "account_data",
+            "org.chatporter.personal_contacts",
+        ]);
+    Ok(url)
+}
+fn session_token(headers: &HeaderMap) -> Result<&str, Error> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "Session invalide.".into()))
+}
+async fn read_contacts(app: &App, owner: &str, token: &str) -> Result<Vec<Value>, Error> {
+    let response = app
+        .http
+        .get(contact_url(app, owner)?)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Le carnet de contacts est temporairement indisponible.".into(),
+            )
+        })?;
+    let status = response.status();
+    let data: Value = response.json().await.map_err(|_| {
+        Error(
+            StatusCode::BAD_GATEWAY,
+            "Réponse du carnet invalide.".into(),
+        )
+    })?;
+    if status == reqwest::StatusCode::NOT_FOUND && data["errcode"] == "M_NOT_FOUND" {
+        return Ok(vec![]);
+    }
+    if !status.is_success() {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "Impossible de lire le carnet de contacts.".into(),
+        ));
+    }
+    data["contacts"].as_array().cloned().ok_or_else(|| {
+        Error(
+            StatusCode::BAD_GATEWAY,
+            "Réponse du carnet invalide.".into(),
+        )
+    })
+}
+async fn contacts_get(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    let contacts = read_contacts(&app, &actor.id, session_token(&headers)?).await?;
+    Ok(Json(
+        json!({"id":actor.id,"owner":actor.id,"contacts":contacts}),
+    ))
+}
+#[derive(Deserialize)]
+struct ContactBatch {
+    contacts: Vec<Value>,
+}
+async fn contacts_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(batch): Json<ContactBatch>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    let token = session_token(&headers)?;
+    // Serialise read/merge/write within this service, including concurrent devices.
+    let _guard = app.contacts_lock.lock().await;
+    let existing = read_contacts(&app, &actor.id, token).await?;
+    let contacts = chatporter_service::contacts::merge(existing, batch.contacts).map_err(bad)?;
+    let response = app
+        .http
+        .put(contact_url(&app, &actor.id)?)
+        .bearer_auth(token)
+        .json(&json!({"contacts":contacts}))
+        .send()
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Le contact n’a pas été confirmé. Réessayez.".into(),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "Impossible d’enregistrer le contact.".into(),
+        ));
+    }
+    Ok(Json(
+        json!({"id":actor.id,"owner":actor.id,"contacts":contacts}),
+    ))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -286,6 +484,18 @@ async fn operation(
         .bind(format!("{}:{op}", actor.id))
         .execute(&mut **tx)
         .await?;
+    if sqlx::query("SELECT 1 FROM cp_deleted_operations WHERE actor=$1 AND operation_id=$2")
+        .bind(&actor.id)
+        .bind(op)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some()
+    {
+        return Err(Error(
+            StatusCode::GONE,
+            "Cette opération concerne une demande supprimée définitivement.".into(),
+        ));
+    }
     let previous = sqlx::query(
         "SELECT fingerprint,request_id FROM cp_operations WHERE actor=$1 AND operation_id=$2",
     )
@@ -518,6 +728,99 @@ async fn message(
     Ok(Json(detail(&app, id).await?))
 }
 
+async fn delete_prepare(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    if !chatporter_service::deletion::admin_can_delete(&actor) {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Seuls les Admins peuvent supprimer une demande.".into(),
+        ));
+    }
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(&format!(
+        "SELECT id,version,{REFERENCE_SQL} AS reference FROM cp_requests r WHERE r.id=$1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
+    let challenge = Uuid::new_v4();
+    sqlx::query("INSERT INTO cp_delete_challenges(challenge,actor,request_id,request_version) VALUES($1,$2,$3,$4)")
+        .bind(challenge).bind(&actor.id).bind(id).bind(row.get::<i64,_>("version")).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"challenge":challenge,"reference":row.get::<String,_>("reference"),"expires_in_seconds":300}),
+    ))
+}
+#[derive(Deserialize)]
+struct DeleteConfirmed {
+    challenge: Uuid,
+    confirmed: bool,
+}
+async fn delete_confirm(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<DeleteConfirmed>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    if !chatporter_service::deletion::admin_can_delete(&actor) {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Seuls les Admins peuvent supprimer une demande.".into(),
+        ));
+    }
+    if !input.confirmed {
+        return Err(bad("La seconde confirmation est obligatoire."));
+    }
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(&format!(
+        "SELECT id,version,{REFERENCE_SQL} AS reference FROM cp_requests r WHERE r.id=$1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        if sqlx::query("SELECT 1 FROM cp_deletion_audit WHERE request_id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            return Ok(Json(json!({"deleted":true,"id":id})));
+        }
+        return Err(Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()));
+    };
+    let valid = sqlx::query("SELECT 1 FROM cp_delete_challenges WHERE challenge=$1 AND actor=$2 AND request_id=$3 AND request_version=$4 AND expires_at>now()")
+        .bind(input.challenge).bind(&actor.id).bind(id).bind(row.get::<i64,_>("version")).fetch_optional(&mut *tx).await?;
+    if valid.is_none() {
+        return Err(conflict(
+            "Confirmation invalide, expirée ou demande modifiée. Recommencez les deux confirmations.",
+        ));
+    }
+    sqlx::query("INSERT INTO cp_deletion_audit(request_id,reference,deleted_by) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(row.get::<String, _>("reference"))
+        .bind(&actor.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO cp_deleted_operations(actor,operation_id,request_id) SELECT actor,operation_id,request_id FROM cp_operations WHERE request_id=$1")
+        .bind(id).execute(&mut *tx).await?;
+    for query in [
+        "DELETE FROM cp_operations WHERE request_id=$1",
+        "DELETE FROM cp_events WHERE request_id=$1",
+        "DELETE FROM cp_requests WHERE id=$1",
+    ] {
+        sqlx::query(query).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"deleted":true,"id":id})))
+}
+
 // The threaded Vodozemac Web build requires an isolated browser context.
 async fn isolation_headers(mut response: Response) -> Response {
     response
@@ -556,6 +859,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
         matrix: matrix.trim_end_matches('/').into(),
+        directory_server: env::var("CHATPORTER_DIRECTORY_SERVER_NAME").ok(),
+        contacts_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     let origin = env::var("CHATPORTER_WEB_ORIGIN")
         .unwrap_or_else(|_| "http://127.0.0.1:8090".into())
@@ -566,9 +871,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"application":"ChatPorter","environment":"recette"})) }),
         )
         .route("/api/me", get(me))
+        .route("/api/contacts", get(contacts_get).post(contacts_post))
+        .route("/api/directory", get(directory))
         .route("/api/requests", get(list).post(create))
         .route("/api/requests/{id}", get(get_detail))
         .route("/api/requests/{id}/actions", post(mutate))
+        .route("/api/requests/{id}/delete-prepare", post(delete_prepare))
+        .route("/api/requests/{id}/delete-confirm", post(delete_confirm))
         .route("/api/requests/{id}/messages", post(message))
         .with_state(app)
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
@@ -585,7 +894,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::var("CHATPORTER_WEB_DIR").unwrap_or_else(|_| "../03-application/build/web".into()),
         ))
         .layer(axum::middleware::map_response(isolation_headers));
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listen_addr: std::net::Ipv4Addr = env::var("CHATPORTER_LISTEN_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse()?;
+    let listener = tokio::net::TcpListener::bind((listen_addr, port)).await?;
     eprintln!("ChatPorter recette : http://127.0.0.1:{port} ; aucune donnée réelle");
     axum::serve(listener, routes).await?;
     Ok(())

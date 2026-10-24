@@ -28,8 +28,21 @@ No real location catalog, institution, person, credentials, backup, runtime
 data or private document is included. Keep deployment catalogs private.
 
 Request records and request exchanges are stored in PostgreSQL, not Matrix
-E2EE rooms. Institutional identity integration, clinical-system connectors,
-durable offline queues, transport notifications and production qualification
-are outside this alpha preview.
+E2EE rooms. Real institutional identity integration, durable offline queues, transport notifications
+and production qualification remain outside this alpha preview.
+
+## October 2026 additions
+
+The authenticated personnel directory includes authorized local accounts even when
+offline. Configure CHATPORTER_DIRECTORY_SERVER_NAME with the Matrix server name.
+Personal contacts use Matrix account data when the client enables the ChatPorter
+fallback. Administrators may delete a request in any state after two confirmations;
+the server binds a short-lived challenge to the actor, request and version, retains
+a minimal deletion audit and prevents retry resurrection. Migration 0003 is additive.
+
+The HL7 v2.6 / FHIR R4 4.0.1 library extracts a synthetic patient/encounter/location
+context. It is not wired to a live clinical system or the request form. No automatic
+synchronization, XML, MLLP, persistence or full profile conformance is claimed.
+See [INTEROPERABILITE.md](INTEROPERABILITE.md) for the accepted subset and limits.
 
 License: AGPL-3.0, consistent with the Twake-based contribution.

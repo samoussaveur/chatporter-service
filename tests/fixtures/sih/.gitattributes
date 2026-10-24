@@ -1,0 +1,2 @@
+# ER7 segments use literal carriage returns, independently of checkout OS.
+*.hl7 -text
