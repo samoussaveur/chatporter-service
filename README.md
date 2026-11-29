@@ -36,7 +36,7 @@ and production qualification remain outside this alpha preview.
 The authenticated personnel directory includes authorized local accounts even when
 offline. Configure CHATPORTER_DIRECTORY_SERVER_NAME with the Matrix server name.
 Personal contacts use Matrix account data when the client enables the ChatPorter
-fallback. Administrators may delete a request in any state after two confirmations;
+fallback. Administrators and regulators may delete a request in any state after two confirmations;
 the server binds a short-lived challenge to the actor, request and version, retains
 a minimal deletion audit and prevents retry resurrection. Migration 0003 is additive.
 
@@ -46,3 +46,13 @@ synchronization, XML, MLLP, persistence or full profile conformance is claimed.
 See [INTEROPERABILITE.md](INTEROPERABILITE.md) for the accepted subset and limits.
 
 License: AGPL-3.0, consistent with the Twake-based contribution.
+
+## Administration and staff directory
+
+Set CHATPORTER_DIRECTORY_SERVER_NAME and, for account lifecycle and the staff
+directory, supply CHATPORTER_SYNAPSE_ADMIN_TOKEN through private server-side
+configuration. Use a dedicated Synapse server for one institution. Keep its
+administrative endpoints private. The role of a ChatPorter admin does not
+grant direct Synapse administration rights. Account changes and role changes
+are audited. Deactivation preserves business history, and permanent identity
+erasure is not implemented. Migrations 0004 and 0005 are additive.

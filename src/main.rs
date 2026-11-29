@@ -1,3 +1,4 @@
+mod admin;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -298,6 +299,8 @@ async fn contacts_post(
 
 #[derive(Clone, Serialize, Deserialize)]
 struct TransportData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_type: Option<String>,
     last_name: String,
     first_name: String,
     sex: String,
@@ -339,11 +342,42 @@ impl TransportData {
         if self.form_version.is_some_and(|v| v != 2) {
             return Err(bad("Version du formulaire inconnue."));
         }
+        let patient = match self.request_type.as_deref() {
+            None | Some("patient_transfer" | "transfer_assistance") => true,
+            Some("specimen" | "equipment") => false,
+            _ => return Err(bad("Type de demande inconnu.")),
+        };
+        if !patient
+            && (self.form_version != Some(2)
+                || self.oxygen
+                || self.perfused
+                || [
+                    &self.last_name,
+                    &self.first_name,
+                    &self.used_name,
+                    &self.birth_date,
+                    &self.ipp,
+                    &self.ins,
+                    &self.sex,
+                    &self.mode,
+                    &self.oxygen_setting,
+                    &self.protocol,
+                    &self.practitioner,
+                ]
+                .iter()
+                .any(|value| !value.trim().is_empty()))
+        {
+            return Err(bad(
+                "Les champs patient ne s’appliquent pas à ce type de demande.",
+            ));
+        }
         if self.form_version == Some(2) {
-            let date = chrono::NaiveDate::parse_from_str(&self.birth_date, "%d/%m/%Y")
-                .map_err(|_| bad("Date de naissance invalide : utilisez JJ/MM/AAAA."))?;
-            if date > chrono::Utc::now().date_naive() {
-                return Err(bad("La date de naissance ne peut pas être future."));
+            if patient {
+                let date = chrono::NaiveDate::parse_from_str(&self.birth_date, "%d/%m/%Y")
+                    .map_err(|_| bad("Date de naissance invalide : utilisez JJ/MM/AAAA."))?;
+                if date > chrono::Utc::now().date_naive() {
+                    return Err(bad("La date de naissance ne peut pas être future."));
+                }
             }
             if self.destination.trim().is_empty() {
                 return Err(bad("La destination est obligatoire."));
@@ -392,18 +426,25 @@ impl TransportData {
                 ));
             }
         }
-        for value in [&self.last_name, &self.first_name, &self.sex, &self.origin] {
-            if value.trim().is_empty() || value.len() > 250 {
-                return Err(bad(
-                    "Nom, prénom, sexe et localisation sont obligatoires (250 caractères maximum).",
-                ));
-            }
+        if self.origin.trim().is_empty() || self.origin.len() > 250 {
+            return Err(bad(
+                "Le lieu de départ est obligatoire (250 caractères maximum).",
+            ));
         }
-        if !matches!(
-            self.mode.as_str(),
-            "marche" | "brancard" | "fauteuil" | "lit"
-        ) {
-            return Err(bad("Choisissez un mode de transport."));
+        if patient {
+            for value in [&self.last_name, &self.first_name, &self.sex] {
+                if value.trim().is_empty() || value.len() > 250 {
+                    return Err(bad(
+                        "Nom, prénom, sexe et localisation sont obligatoires (250 caractères maximum).",
+                    ));
+                }
+            }
+            if !matches!(
+                self.mode.as_str(),
+                "marche" | "brancard" | "fauteuil" | "lit" | "a_determiner"
+            ) {
+                return Err(bad("Choisissez un mode de transport."));
+            }
         }
         if self.oxygen && self.oxygen_setting.trim().is_empty() {
             return Err(bad("Renseignez le réglage d’oxygène prescrit."));
@@ -737,7 +778,7 @@ async fn delete_prepare(
     if !chatporter_service::deletion::admin_can_delete(&actor) {
         return Err(Error(
             StatusCode::FORBIDDEN,
-            "Seuls les Admins peuvent supprimer une demande.".into(),
+            "Seuls les Admins et Régulateurs peuvent supprimer une demande.".into(),
         ));
     }
     let mut tx = app.db.begin().await?;
@@ -771,7 +812,7 @@ async fn delete_confirm(
     if !chatporter_service::deletion::admin_can_delete(&actor) {
         return Err(Error(
             StatusCode::FORBIDDEN,
-            "Seuls les Admins peuvent supprimer une demande.".into(),
+            "Seuls les Admins et Régulateurs peuvent supprimer une demande.".into(),
         ));
     }
     if !input.confirmed {
@@ -871,8 +912,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"application":"ChatPorter","environment":"recette"})) }),
         )
         .route("/api/me", get(me))
+        .route("/api/admin/users", get(admin::users))
+        .route("/api/admin/roles", post(admin::role))
+        .route("/api/admin/audit", get(admin::audit))
+        .route("/api/admin/accounts", post(admin::account))
+        .route("/api/admin/overview", get(admin::overview))
         .route("/api/contacts", get(contacts_get).post(contacts_post))
         .route("/api/directory", get(directory))
+        .route("/api/staff", get(admin::staff))
         .route("/api/requests", get(list).post(create))
         .route("/api/requests/{id}", get(get_detail))
         .route("/api/requests/{id}/actions", post(mutate))
@@ -908,6 +955,33 @@ mod form_tests {
     use super::*;
     fn data() -> TransportData {
         serde_json::from_value(json!({"last_name":"FICTIF", "first_name":"Alex", "sex":"F", "origin":"Départ", "destination":"Arrivée", "mode":"brancard", "oxygen":false,"oxygen_setting":"", "perfused":false,"equipment":"","notes":"","form_version":2,"birth_date":"29/02/2024","timing":"immediate"})).unwrap()
+    }
+    #[test]
+    fn material_and_specimens_exclude_patient_fields() {
+        let mut d = data();
+        d.request_type = Some("specimen".into());
+        assert!(d.validate().is_err());
+        d.last_name.clear();
+        d.first_name.clear();
+        d.sex.clear();
+        d.mode.clear();
+        d.birth_date.clear();
+        assert!(d.validate().is_ok());
+        d.request_type = Some("equipment".into());
+        assert!(d.validate().is_ok());
+        d.destination.clear();
+        assert!(d.validate().is_err());
+        d.request_type = Some("invalid".into());
+        assert!(d.validate().is_err());
+    }
+    #[test]
+    fn unknown_transport_and_optional_identifiers() {
+        let mut d = data();
+        d.mode = "a_determiner".into();
+        assert!(d.ipp.is_empty() && d.ins.is_empty());
+        assert!(d.validate().is_ok());
+        d.mode = "invented".into();
+        assert!(d.validate().is_err());
     }
     #[test]
     fn calendar_and_scheduling() {
