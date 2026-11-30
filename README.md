@@ -43,7 +43,7 @@ Types de demande disponibles : transfert inter-service, prélèvement, matériel
 | GET /api/health | Vérifier la disponibilité du service. |
 | GET /api/me | Lire le rôle du compte Matrix connecté. |
 | GET, POST /api/requests | Lire et créer les demandes. |
-| GET /api/requests/{id} | Lire la demande et ses échanges. |
+| GET /api/requests/{id} | Lire la demande, ses échanges et le nom du créateur (creator_name). |
 | POST /api/requests/{id}/actions | Affecter, désaffecter, mettre en attente, reprendre, clôturer ou rouvrir selon le rôle et l’état. |
 | POST /api/requests/{id}/messages | Participer aux échanges d’une demande active. |
 | GET /api/archives | Consulter les archives, par jour, semaine, mois ou année. |

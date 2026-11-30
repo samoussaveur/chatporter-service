@@ -519,13 +519,19 @@ async fn detail(app: &App, id: Uuid) -> Result<Value, Error> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let row = sqlx::query(&format!("{} WHERE r.id=$1", select_requests()))
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
+    let row = sqlx::query(&format!(
+        "SELECT request.*, author.name AS creator_name
+         FROM ({}) request JOIN cp_users author ON author.mxid=request.creator
+         WHERE request.id=$1",
+        select_requests()
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error(StatusCode::NOT_FOUND, "Demande introuvable.".into()))?;
     let events=sqlx::query("SELECT id,actor,actor_name,kind,content,created_at FROM cp_events WHERE request_id=$1 ORDER BY id").bind(id).fetch_all(&mut *tx).await?;
     let mut value = row_json(&row);
+    value["creator_name"] = json!(row.get::<String, _>("creator_name"));
     value["events"]=json!(events.iter().map(|r|json!({"id":r.get::<i64,_>("id"),"actor":r.get::<String,_>("actor"),"actor_name":r.get::<String,_>("actor_name"),"kind":r.get::<String,_>("kind"),"content":r.get::<Value,_>("content"),"created_at":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect::<Vec<_>>());
     tx.commit().await?;
     Ok(value)
