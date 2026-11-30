@@ -1,6 +1,6 @@
 # ChatPorter service — alpha preview
 
-Rust/Axum/PostgreSQL transport-request workflow for the ChatPorter Twake fork.
+Rust/Axum/PostgreSQL transport-request workflow for the [ChatPorter Flutter client](https://github.com/samoussaveur/chatporter-client).
 Matrix validates access tokens; trusted local roles authorize workflow actions.
 Database transactions, row locks and idempotency keys protect state changes.
 UUIDs remain technical identifiers. Public references use a global sequence
@@ -17,8 +17,11 @@ Use a dedicated PostgreSQL database and a Matrix test server. Set these locally:
 - CHATPORTER_PORT: local port, e.g. 8092 (8088 is deliberately excluded).
 - CHATPORTER_WEB_ORIGIN: exact frontend origin for CORS.
 - CHATPORTER_WEB_DIR: directory of the compiled frontend.
+- CHATPORTER_LISTEN_ADDR: bind address, defaults to loopback.
+- CHATPORTER_DIRECTORY_SERVER_NAME: Matrix server name for local directory and activity access.
+- CHATPORTER_SYNAPSE_ADMIN_TOKEN: optional server-side credential for account administration and Synapse directory access.
 
-Run cargo run, cargo test and cargo clippy -- -D warnings. Startup applies
+Run `cargo run --locked` to start the service and `cargo test --locked` for the automated tests. Startup applies
 SQL migrations to the configured database; use a dedicated test database.
 cp_users roles must be managed by a trusted deployment administrator. There
 is no public endpoint that lets a client grant itself administrative rights.
@@ -31,7 +34,26 @@ Request records and request exchanges are stored in PostgreSQL, not Matrix
 E2EE rooms. Real institutional identity integration, durable offline queues, transport notifications
 and production qualification remain outside this alpha preview.
 
-## October 2026 additions
+## Demandes et API
+
+Types de demande disponibles : transfert inter-service, prélèvement, matériel médical et aide au transfert. L’identification patient reste obligatoire pour les deux types de transfert. Elle est facultative pour les prélèvements et le matériel. Une demande de prélèvement peut enregistrer des destinations supplémentaires ordonnées. Les demandes historiques à destination unique restent lisibles avec le même format.
+
+| API | Rôle |
+| --- | --- |
+| GET /api/health | Vérifier la disponibilité du service. |
+| GET /api/me | Lire le rôle du compte Matrix connecté. |
+| GET, POST /api/requests | Lire et créer les demandes. |
+| GET /api/requests/{id} | Lire la demande et ses échanges. |
+| POST /api/requests/{id}/actions | Affecter, désaffecter, mettre en attente, reprendre, clôturer ou rouvrir selon le rôle et l’état. |
+| POST /api/requests/{id}/messages | Participer aux échanges d’une demande active. |
+| GET /api/archives | Consulter les archives, par jour, semaine, mois ou année. |
+| GET /api/directory, GET /api/staff, GET ou POST /api/contacts | Annuaire, personnel et contacts. |
+| GET /api/admin/users, /api/admin/audit, /api/admin/overview | Comptes, audit et état pour l’administration. |
+| POST /api/admin/roles, /api/admin/accounts | Gérer les rôles et comptes avec les droits Admin. |
+
+Les mutations des demandes utilisent des clés d’idempotence et, pour les transitions, la version attendue de la demande. Les deux confirmations de suppression passent par les routes delete-prepare et delete-confirm sous /api/requests/{id}.
+
+## Annuaire, contacts et interopérabilité
 
 The authenticated personnel directory includes authorized local accounts even when
 offline. Configure CHATPORTER_DIRECTORY_SERVER_NAME with the Matrix server name.
@@ -64,9 +86,12 @@ can use `GET /api/activity/options`, `GET /api/activity` and
 `GET /api/activity/export.csv`. Reports take inclusive `from` and `to` dates
 and a `scale` (hour, day, week, month or year). Optional `origin`,
 `destination` and `kind` parameters filter the request cohort. Dates are
-grouped in Europe/Paris time.
+grouped in Europe/Paris time. The hourly view supports up to 7 days and
+the daily view up to 93 days. Weekly, monthly and yearly views support
+up to two years. Completion metrics follow the requests created in the
+selected period. Open workload is measured when the report is generated.
 
-Reports and CSV expose aggregates only. A fixed hour/origin/destination/type
+Reports and CSV expose aggregates only. A fixed Paris hour/origin/destination-set/type
 cell needs at least ten requests for volume to be reported. Outcome and timing
 metrics also require at least ten eligible completed requests and three
 distinct contributors for both assignment and closure. Groups that contain a
