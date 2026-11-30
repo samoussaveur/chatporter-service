@@ -300,6 +300,13 @@ async fn contacts_post(
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct AdditionalDestination {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct TransportData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_type: Option<String>,
@@ -308,6 +315,8 @@ struct TransportData {
     sex: String,
     origin: String,
     destination: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_destinations: Vec<AdditionalDestination>,
     mode: String,
     oxygen: bool,
     oxygen_setting: String,
@@ -344,23 +353,44 @@ impl TransportData {
         if self.form_version.is_some_and(|v| v != 2) {
             return Err(bad("Version du formulaire inconnue."));
         }
-        let patient = match self.request_type.as_deref() {
+        let patient_transport = match self.request_type.as_deref() {
             None | Some("patient_transfer" | "transfer_assistance") => true,
             Some("specimen" | "equipment") => false,
             _ => return Err(bad("Type de demande inconnu.")),
         };
-        if !patient
+        if !self.additional_destinations.is_empty()
+            && (self.request_type.as_deref() != Some("specimen") || self.form_version != Some(2))
+        {
+            return Err(bad(
+                "Les destinations multiples sont réservées aux prélèvements.",
+            ));
+        }
+        if self
+            .additional_destinations
+            .iter()
+            .any(|destination| destination.name.trim().is_empty() || destination.name.len() > 250)
+        {
+            return Err(bad(
+                "Renseignez chaque destination (250 caractères maximum).",
+            ));
+        }
+        let has_patient_identity = patient_transport
+            || [
+                &self.last_name,
+                &self.first_name,
+                &self.used_name,
+                &self.birth_date,
+                &self.ipp,
+                &self.ins,
+                &self.sex,
+            ]
+            .iter()
+            .any(|value| !value.trim().is_empty());
+        if !patient_transport
             && (self.form_version != Some(2)
                 || self.oxygen
                 || self.perfused
                 || [
-                    &self.last_name,
-                    &self.first_name,
-                    &self.used_name,
-                    &self.birth_date,
-                    &self.ipp,
-                    &self.ins,
-                    &self.sex,
                     &self.mode,
                     &self.oxygen_setting,
                     &self.protocol,
@@ -370,11 +400,11 @@ impl TransportData {
                 .any(|value| !value.trim().is_empty()))
         {
             return Err(bad(
-                "Les champs patient ne s’appliquent pas à ce type de demande.",
+                "Les conditions de transport du patient ne s’appliquent pas à ce type de demande.",
             ));
         }
         if self.form_version == Some(2) {
-            if patient {
+            if has_patient_identity {
                 let date = chrono::NaiveDate::parse_from_str(&self.birth_date, "%d/%m/%Y")
                     .map_err(|_| bad("Date de naissance invalide : utilisez JJ/MM/AAAA."))?;
                 if date > chrono::Utc::now().date_naive() {
@@ -418,7 +448,13 @@ impl TransportData {
         for (location, label) in [
             (&self.origin_location, &self.origin),
             (&self.destination_location, &self.destination),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.additional_destinations
+                .iter()
+                .map(|destination| (&destination.location, &destination.name)),
+        ) {
             if let Some(location) = location
                 && (!locations.contains(location)
                     || location["full_name"].as_str() != Some(label.as_str()))
@@ -433,7 +469,7 @@ impl TransportData {
                 "Le lieu de départ est obligatoire (250 caractères maximum).",
             ));
         }
-        if patient {
+        if has_patient_identity {
             for value in [&self.last_name, &self.first_name, &self.sex] {
                 if value.trim().is_empty() || value.len() > 250 {
                     return Err(bad(
@@ -441,6 +477,8 @@ impl TransportData {
                     ));
                 }
             }
+        }
+        if patient_transport {
             if !matches!(
                 self.mode.as_str(),
                 "marche" | "brancard" | "fauteuil" | "lit" | "a_determiner"
@@ -608,7 +646,7 @@ async fn list(
             .replace('_', "\\_")
     );
     let offset = query.offset.unwrap_or(0).max(0);
-    let rows=sqlx::query(&format!("SELECT * FROM ({}) AS r WHERE r.assignment->>'status'=$1 AND (r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2 OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2 OR r.id::text ILIKE $2 OR r.reference ILIKE $2) ORDER BY r.created_at DESC,r.id LIMIT 101 OFFSET $3", select_requests())).bind(&status).bind(search).bind(offset).fetch_all(&app.db).await?;
+    let rows=sqlx::query(&format!("SELECT * FROM ({}) AS r WHERE r.assignment->>'status'=$1 AND (r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2 OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2 OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place WHERE place->>'name' ILIKE $2) OR r.id::text ILIKE $2 OR r.reference ILIKE $2) ORDER BY r.created_at DESC,r.id LIMIT 101 OFFSET $3", select_requests())).bind(&status).bind(search).bind(offset).fetch_all(&app.db).await?;
     let counts=sqlx::query("SELECT assignment->>'status' AS status,count(*) AS count FROM cp_requests GROUP BY assignment->>'status'").fetch_all(&app.db).await?;
     let counts: serde_json::Map<String, Value> = counts
         .iter()
@@ -963,11 +1001,19 @@ mod form_tests {
         serde_json::from_value(json!({"last_name":"FICTIF", "first_name":"Alex", "sex":"F", "origin":"Départ", "destination":"Arrivée", "mode":"brancard", "oxygen":false,"oxygen_setting":"", "perfused":false,"equipment":"","notes":"","form_version":2,"birth_date":"29/02/2024","timing":"immediate"})).unwrap()
     }
     #[test]
-    fn material_and_specimens_exclude_patient_fields() {
+    fn material_and_specimens_allow_complete_identity_without_transport_conditions() {
         let mut d = data();
         d.request_type = Some("specimen".into());
         assert!(d.validate().is_err());
+        d.mode.clear();
+        assert!(d.validate().is_ok());
+        d.request_type = Some("equipment".into());
+        assert!(d.validate().is_ok());
+        d.oxygen = true;
+        assert!(d.validate().is_err());
+        d.oxygen = false;
         d.last_name.clear();
+        assert!(d.validate().is_err());
         d.first_name.clear();
         d.sex.clear();
         d.mode.clear();
@@ -978,6 +1024,38 @@ mod form_tests {
         d.destination.clear();
         assert!(d.validate().is_err());
         d.request_type = Some("invalid".into());
+        assert!(d.validate().is_err());
+    }
+    #[test]
+    fn specimen_accepts_ordered_additional_destinations_only() {
+        let mut d = data();
+        d.mode.clear();
+        d.request_type = Some("specimen".into());
+        d.additional_destinations.push(AdditionalDestination {
+            name: "Laboratoire fictif".into(),
+            location: None,
+        });
+        d.additional_destinations.push(AdditionalDestination {
+            name: "Réception fictive".into(),
+            location: None,
+        });
+        assert!(d.validate().is_ok());
+        let stored = serde_json::to_value(&d).unwrap();
+        assert_eq!(
+            stored["additional_destinations"][0]["name"],
+            "Laboratoire fictif"
+        );
+        assert_eq!(
+            stored["additional_destinations"][1]["name"],
+            "Réception fictive"
+        );
+        d.request_type = Some("equipment".into());
+        assert!(d.validate().is_err());
+        d.request_type = Some("specimen".into());
+        d.additional_destinations[0].name.clear();
+        assert!(d.validate().is_err());
+        d.additional_destinations[0].name = "Laboratoire fictif".into();
+        d.additional_destinations[0].location = Some(json!({"id": "inconnu"}));
         assert!(d.validate().is_err());
     }
     #[test]

@@ -35,8 +35,10 @@ pub(super) async fn list(
                 ORDER BY id DESC LIMIT 1
             ) e ON true
             WHERE r.assignment->>'status'='archived'
-              AND strpos(lower(concat_ws(' ',r.data->>'last_name',r.data->>'first_name',
+              AND (strpos(lower(concat_ws(' ',r.data->>'last_name',r.data->>'first_name',
                   r.data->>'origin',r.data->>'destination',r.reference,r.id::text)), lower($1))>0
+                  OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place
+                             WHERE strpos(lower(place->>'name'),lower($1))>0))
         ), periods AS (
             SELECT archived.*, date_trunc($2,archived_at AT TIME ZONE 'Europe/Paris')::date AS period
             FROM archived

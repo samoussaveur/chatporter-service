@@ -1,10 +1,23 @@
--- Fixed disclosure cells: Paris civil hour × origin × destination × type.
+-- Fixed disclosure cells: Paris civil hour × origin × set of destinations × type.
+-- A request belongs to one cell even when several destinations match.
 -- A wider rollup containing a suppressed cell is itself suppressed.
 WITH cohort AS (
     SELECT r.id, r.created_at, r.assignment,
            date_trunc('hour',r.created_at AT TIME ZONE 'Europe/Paris') AS cell_hour,
            coalesce(r.data->'origin_location'->>'parent_id',r.data->'origin_location'->>'id','legacy') AS origin,
-           coalesce(r.data->'destination_location'->>'parent_id',r.data->'destination_location'->>'id','legacy') AS destination,
+           CASE WHEN r.data ? 'additional_destinations' THEN
+               ARRAY(
+                   SELECT DISTINCT service FROM (
+                       SELECT coalesce(r.data->'destination_location'->>'parent_id',
+                                       r.data->'destination_location'->>'id','legacy') AS service
+                       UNION ALL
+                       SELECT coalesce(place->'location'->>'parent_id',place->'location'->>'id','legacy')
+                       FROM jsonb_array_elements(r.data->'additional_destinations') AS place
+                   ) services ORDER BY service
+               )
+           ELSE ARRAY[coalesce(r.data->'destination_location'->>'parent_id',
+                               r.data->'destination_location'->>'id','legacy')]
+           END AS destination,
            coalesce(r.data->>'request_type','legacy') AS kind
     FROM cp_requests r
     WHERE r.created_at >= ($1::date::timestamp AT TIME ZONE 'Europe/Paris')
@@ -12,7 +25,7 @@ WITH cohort AS (
 ), scoped AS MATERIALIZED (
     SELECT * FROM cohort c
     WHERE ($4::text IS NULL OR c.origin=$4)
-      AND ($5::text IS NULL OR c.destination=$5)
+      AND ($5::text IS NULL OR $5=ANY(c.destination))
       AND ($6::text IS NULL OR c.kind=$6)
 ), timeline AS (
     SELECT e.request_id,e.id,e.actor,e.created_at,e.content,

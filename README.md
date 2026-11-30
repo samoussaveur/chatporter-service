@@ -71,3 +71,11 @@ cell needs at least ten requests for volume to be reported. Outcome and timing
 metrics also require at least ten eligible completed requests and three
 distinct contributors for both assignment and closure. Groups that contain a
 suppressed cell inherit its suppression.
+
+
+Specimen requests can provide an ordered `additional_destinations` list.
+Each entry includes `name` and may carry a catalog `location`. The original
+`destination` is still required and remains the first stop. Destination
+filters match any structured destination, while each request contributes once
+to the report total. Disclosure cells partition requests by their distinct
+set of destination services.
