@@ -1,0 +1,10 @@
+modules:
+  - module: chatporter_room_policy.PrivateRooms
+    config: {}
+federation_domain_whitelist: []
+allow_public_rooms_over_federation: false
+allow_public_rooms_without_auth: false
+enable_room_list_search: false
+allow_guest_access: false
+room_list_publication_rules:
+  - action: deny

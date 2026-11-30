@@ -110,3 +110,5 @@ Each entry includes `name` and may carry a catalog `location`. The original
 filters match any structured destination, while each request contributes once
 to the report total. Disclosure cells partition requests by their distinct
 set of destination services.
+
+Pour une instance interne, configurer la [politique de salons privés Matrix](deployment/synapse/README.md).
