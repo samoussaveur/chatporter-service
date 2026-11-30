@@ -53,6 +53,12 @@ Types de demande disponibles : transfert inter-service, prélèvement, matériel
 
 Les mutations des demandes utilisent des clés d’idempotence et, pour les transitions, la version attendue de la demande. Les deux confirmations de suppression passent par les routes delete-prepare et delete-confirm sous /api/requests/{id}.
 
+### Portée et critères de recherche
+
+GET /api/requests avec status=mine utilise le compte de la session. Un compte standard retrouve ses créations. Les gestionnaires retrouvent leurs créations et leurs affectations actives sans doublon. Le paramètre states accepte une liste d’états séparés par des virgules. Les archives personnelles utilisent mine=true sur GET /api/archives et restent limitées aux créations du compte.
+
+Les deux routes de liste acceptent origin, destination, kinds, timing, from et to. Les lieux utilisent les identifiants de service du catalogue. Destination couvre aussi les destinations supplémentaires. kinds est une liste de types séparés par des virgules. Les dates inclusives s’appliquent en heure de Paris, sur la création des demandes actives et la clôture des archives. Sur GET /api/requests, sort=appointment est disponible avec timing=scheduled. Le filtrage précède la pagination.
+
 ## Annuaire, contacts et interopérabilité
 
 The authenticated personnel directory includes authorized local accounts even when

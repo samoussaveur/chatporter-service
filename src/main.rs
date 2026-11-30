@@ -1,6 +1,7 @@
 mod activity;
 mod admin;
 mod archives;
+mod request_filters;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -618,25 +619,79 @@ async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, E
         json!({"id":actor.id,"name":actor.name,"role":actor.role,"manage":actor.manager(),"regulate":actor.regulator()}),
     ))
 }
+const ACTIVE_REQUEST_STATES: &[&str] = &["waiting", "in_progress", "instruction"];
+fn personal_request_states(filter: Option<&str>) -> Result<Vec<String>, Error> {
+    let Some(filter) = filter else {
+        return Ok(ACTIVE_REQUEST_STATES
+            .iter()
+            .map(|state| (*state).into())
+            .collect());
+    };
+    if filter.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut states = Vec::new();
+    for state in filter.split(',') {
+        if !ACTIVE_REQUEST_STATES.contains(&state) && state != "archived" {
+            return Err(bad("État indisponible dans vos demandes."));
+        }
+        if !states.iter().any(|existing| existing == state) {
+            states.push(state.to_string());
+        }
+    }
+    Ok(states)
+}
+
 #[derive(Deserialize)]
 struct Listing {
     status: Option<String>,
+    states: Option<String>,
     q: Option<String>,
     offset: Option<i64>,
+    #[serde(flatten)]
+    filters: request_filters::RequestFilters,
 }
+#[cfg(test)]
+mod request_scope_tests {
+    use super::*;
+
+    #[test]
+    fn personal_state_filters_default_to_active_and_support_owned_archives() {
+        assert_eq!(
+            personal_request_states(None).ok().unwrap(),
+            ACTIVE_REQUEST_STATES
+        );
+        assert_eq!(
+            personal_request_states(Some("archived,instruction,archived"))
+                .ok()
+                .unwrap(),
+            ["archived", "instruction"]
+        );
+        assert!(personal_request_states(Some("invalid")).is_err());
+        assert!(personal_request_states(Some("")).ok().unwrap().is_empty());
+    }
+}
+
 async fn list(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<Listing>,
 ) -> Result<Json<Value>, Error> {
-    identity(&app, &headers).await?;
+    let actor = identity(&app, &headers).await?;
     let status = query.status.unwrap_or_else(|| "waiting".into());
     if !matches!(
         status.as_str(),
-        "waiting" | "in_progress" | "instruction" | "archived"
+        "waiting" | "in_progress" | "instruction" | "archived" | "mine"
     ) {
         return Err(bad("État inconnu."));
     }
+    let personal = status == "mine";
+    let manager = actor.manager();
+    let personal_states = if personal {
+        personal_request_states(query.states.as_deref())?
+    } else {
+        Vec::new()
+    };
     let search = format!(
         "%{}%",
         query
@@ -646,15 +701,76 @@ async fn list(
             .replace('_', "\\_")
     );
     let offset = query.offset.unwrap_or(0).max(0);
-    let rows=sqlx::query(&format!("SELECT * FROM ({}) AS r WHERE r.assignment->>'status'=$1 AND (r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2 OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2 OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place WHERE place->>'name' ILIKE $2) OR r.id::text ILIKE $2 OR r.reference ILIKE $2) ORDER BY r.created_at DESC,r.id LIMIT 101 OFFSET $3", select_requests())).bind(&status).bind(search).bind(offset).fetch_all(&app.db).await?;
-    let counts=sqlx::query("SELECT assignment->>'status' AS status,count(*) AS count FROM cp_requests GROUP BY assignment->>'status'").fetch_all(&app.db).await?;
-    let counts: serde_json::Map<String, Value> = counts
-        .iter()
-        .map(|r| (r.get("status"), json!(r.get::<i64, _>("count"))))
-        .collect();
-    Ok(Json(
-        json!({"items":rows.iter().take(100).map(row_json).collect::<Vec<_>>(),"more":rows.len()>100,"counts":counts}),
+    let filters = query.filters.validate()?;
+    let predicate = request_filters::predicate(8, "r.created_at");
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM ({}) AS r
+         WHERE (
+             (NOT $6 AND r.assignment->>'status'=$1) OR
+             ($6 AND r.assignment->>'status'=ANY($5)
+                 AND (r.creator=$4 OR ($7
+                       AND r.assignment->>'status' IN ('in_progress','instruction')
+                       AND r.assignment->>'assignee'=$4)))
+         )
+           AND (
+               r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2
+               OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2
+               OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place
+                          WHERE place->>'name' ILIKE $2)
+               OR r.id::text ILIKE $2 OR r.reference ILIKE $2
+           )
+         {predicate}
+         ORDER BY CASE WHEN $14 THEN r.data->>'appointment_date' END,
+                  CASE WHEN $14 THEN r.data->>'appointment_time' END,
+                  r.created_at DESC,r.id LIMIT 101 OFFSET $3",
+        select_requests()
     ))
+    .bind(&status)
+    .bind(search)
+    .bind(offset)
+    .bind(&actor.id)
+    .bind(&personal_states)
+    .bind(personal)
+    .bind(manager)
+    .bind(&filters.origin)
+    .bind(&filters.destination)
+    .bind(&filters.kinds)
+    .bind(&filters.timing)
+    .bind(filters.from)
+    .bind(filters.to)
+    .bind(filters.by_appointment)
+    .fetch_all(&app.db)
+    .await?;
+    let counts = sqlx::query(
+        "SELECT assignment->>'status' AS status, count(*) AS count,
+                count(*) FILTER (WHERE creator=$1 OR ($2
+                    AND assignment->>'status' IN ('in_progress','instruction')
+                    AND assignment->>'assignee'=$1)) AS own_count
+         FROM cp_requests GROUP BY assignment->>'status'",
+    )
+    .bind(&actor.id)
+    .bind(manager)
+    .fetch_all(&app.db)
+    .await?;
+    let mut own_active = 0;
+    let mut totals = serde_json::Map::new();
+    let mut personal_counts = serde_json::Map::new();
+    for row in counts {
+        let status: String = row.get("status");
+        let own_count: i64 = row.get("own_count");
+        if ACTIVE_REQUEST_STATES.contains(&status.as_str()) {
+            own_active += own_count;
+        }
+        personal_counts.insert(status.clone(), json!(own_count));
+        totals.insert(status, json!(row.get::<i64, _>("count")));
+    }
+    totals.insert("mine".into(), json!(own_active));
+    Ok(Json(json!({
+        "items": rows.iter().take(100).map(row_json).collect::<Vec<_>>(),
+        "more": rows.len() > 100,
+        "counts": totals,
+        "personal_counts": personal_counts
+    })))
 }
 async fn get_detail(
     State(app): State<App>,
