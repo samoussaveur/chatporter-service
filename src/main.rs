@@ -1,4 +1,5 @@
 mod admin;
+mod archives;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -921,6 +922,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/directory", get(directory))
         .route("/api/staff", get(admin::staff))
         .route("/api/requests", get(list).post(create))
+        .route("/api/archives", get(archives::list))
         .route("/api/requests/{id}", get(get_detail))
         .route("/api/requests/{id}/actions", post(mutate))
         .route("/api/requests/{id}/delete-prepare", post(delete_prepare))
