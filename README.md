@@ -56,3 +56,18 @@ administrative endpoints private. The role of a ChatPorter admin does not
 grant direct Synapse administration rights. Account changes and role changes
 are audited. Deactivation preserves business history, and permanent identity
 erasure is not implemented. Migrations 0004 and 0005 are additive.
+
+## Activity reports
+
+Authenticated administrators and regulators of the configured Matrix server
+can use `GET /api/activity/options`, `GET /api/activity` and
+`GET /api/activity/export.csv`. Reports take inclusive `from` and `to` dates
+and a `scale` (hour, day, week, month or year). Optional `origin`,
+`destination` and `kind` parameters filter the request cohort. Dates are
+grouped in Europe/Paris time.
+
+Reports and CSV expose aggregates only. A fixed hour/origin/destination/type
+cell needs at least ten requests for volume to be reported. Outcome and timing
+metrics also require at least ten eligible completed requests and three
+distinct contributors for both assignment and closure. Groups that contain a
+suppressed cell inherit its suppression.
