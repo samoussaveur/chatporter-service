@@ -19,7 +19,7 @@ fn publishable(volume: i64, contributors: i64) -> bool {
     volume >= MIN_REQUESTS && contributors >= MIN_AGENTS
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Filters {
     from: chrono::NaiveDate,
     to: chrono::NaiveDate,
@@ -27,6 +27,25 @@ pub(super) struct Filters {
     origin: Option<String>,
     destination: Option<String>,
     kind: Option<String>,
+    #[serde(default)]
+    compare: bool,
+}
+
+impl Filters {
+    fn previous(&self) -> Result<Self, Error> {
+        let span = self.to - self.from + chrono::Duration::days(1);
+        Ok(Self {
+            from: self
+                .from
+                .checked_sub_signed(span)
+                .ok_or_else(|| bad("Période précédente invalide."))?,
+            to: self
+                .from
+                .pred_opt()
+                .ok_or_else(|| bad("Période précédente invalide."))?,
+            ..self.clone()
+        })
+    }
 }
 
 async fn authorized(app: &App, headers: &HeaderMap) -> Result<(), Error> {
@@ -99,9 +118,7 @@ async fn report_data(app: &App, f: &Filters) -> Result<Value, Error> {
         }
     }
     let mut tx = app.db.begin().await?;
-    sqlx::query("SET LOCAL jit = off")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
     sqlx::query("SET LOCAL statement_timeout = '15s'")
         .execute(&mut *tx)
         .await?;
@@ -121,6 +138,7 @@ async fn report_data(app: &App, f: &Filters) -> Result<Value, Error> {
     let mut series = Vec::new();
     let mut types = Vec::new();
     let mut summary = Value::Null;
+    let mut flows = json!([]);
     for r in rows {
         let bucket: Option<String> = r.get("bucket");
         let kind: Option<String> = r.get("kind");
@@ -146,9 +164,14 @@ async fn report_data(app: &App, f: &Filters) -> Result<Value, Error> {
             types.push(result);
         } else {
             summary = result;
+            flows = r
+                .get::<Option<Value>, _>("flows")
+                .unwrap_or_else(|| json!([]));
         }
     }
-    Ok(json!({"summary":summary,"series":series,"types":types,"generated_at":chrono::Utc::now()}))
+    Ok(
+        json!({"summary":summary,"series":series,"types":types,"flows":flows,"generated_at":chrono::Utc::now()}),
+    )
 }
 
 pub(super) async fn csv(
@@ -158,14 +181,27 @@ pub(super) async fn csv(
 ) -> Result<impl IntoResponse, Error> {
     authorized(&app, &headers).await?;
     let data = report_data(&app, &filters).await?;
+    let previous = if filters.compare {
+        let previous = filters.previous()?;
+        let report = report_data(&app, &previous).await?;
+        Some((previous, report))
+    } else {
+        None
+    };
     let places = places();
     let label = |id: Option<&str>| {
         id.and_then(|id| places.iter().find(|p| p["id"].as_str() == Some(id)))
             .and_then(|p| p["label"].as_str())
-            .unwrap_or("Tous")
+            .unwrap_or_else(|| {
+                if id.is_some() {
+                    "Service non renseigné"
+                } else {
+                    "Tous"
+                }
+            })
     };
     let mut csv = String::from(
-        "\u{feff}Vue;Periode;Type;Origine;Destination;Du;Au;Recues;Ouvertes;Accomplies;Moyenne min;Mediane min;P90 min;Affectation min;Total min;Instruction min\r\n",
+        "\u{feff}Vue;Periode;Type;Origine;Destination;Du;Au;Recues;Ouvertes;Accomplies;Moyenne min;Mediane min;P90 min;Affectation min;Total min;Instruction min;Comparaison\r\n",
     );
     let quote = |s: &str| {
         let guard = s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r']);
@@ -175,7 +211,7 @@ pub(super) async fn csv(
             s.replace('"', "\"\"")
         )
     };
-    let mut write = |category: &str, row: &Value| {
+    let mut write = |category: &str, row: &Value, filters: &Filters, period: &str| {
         let mut cells = vec![
             category.to_string(),
             row["period"].as_str().unwrap_or("").to_string(),
@@ -183,8 +219,8 @@ pub(super) async fn csv(
                 .as_str()
                 .unwrap_or(filters.kind.as_deref().unwrap_or("Tous"))
                 .to_string(),
-            label(filters.origin.as_deref()).to_string(),
-            label(filters.destination.as_deref()).to_string(),
+            label(row["departure"].as_str().or(filters.origin.as_deref())).to_string(),
+            label(row["arrival"].as_str().or(filters.destination.as_deref())).to_string(),
             filters.from.to_string(),
             filters.to.to_string(),
         ];
@@ -206,16 +242,32 @@ pub(super) async fn csv(
                     .unwrap_or_else(|| "Non publiable".into()),
             );
         }
+        cells.push(period.to_string());
         csv.push_str(&cells.iter().map(|s| quote(s)).collect::<Vec<_>>().join(";"));
         csv.push_str("\r\n");
     };
-    if !data["summary"].is_null() {
-        write("Synthèse", &data["summary"]);
-    }
-    for (key, category) in [("series", "Période"), ("types", "Type")] {
-        if let Some(rows) = data[key].as_array() {
+    for (filter, data, period) in std::iter::once((&filters, &data, "Période sélectionnée"))
+        .chain(previous.as_ref().map(|(f, d)| (f, d, "Période précédente")))
+    {
+        if !data["summary"].is_null() {
+            write("Synthèse", &data["summary"], filter, period);
+        }
+        for (key, category) in [("series", "Période"), ("types", "Type")] {
+            if let Some(rows) = data[key].as_array() {
+                for row in rows {
+                    write(category, row, filter, period);
+                }
+            }
+        }
+        if let Some(rows) = data["flows"].as_array() {
             for row in rows {
-                write(category, row);
+                let category = match row["axis"].as_str() {
+                    Some("origins") => "Départs",
+                    Some("destinations") => "Destinations",
+                    Some("routes") => "Trajets",
+                    _ => continue,
+                };
+                write(category, row, filter, period);
             }
         }
     }

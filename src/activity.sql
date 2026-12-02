@@ -69,8 +69,27 @@ WITH cohort AS (
            avg(e.instruction_minutes) FILTER (WHERE e.completed) AS instruction_minutes
     FROM events e JOIN cells c USING (cell_hour,origin,destination,kind)
     GROUP BY GROUPING SETS ((), (date_trunc($3,e.cell_hour)), (e.kind))
+), flow_counts AS (
+    SELECT flow.axis, flow.departure, flow.arrival,
+           CASE WHEN bool_and(c.volume_ok) THEN count(*) END AS received
+    FROM events e JOIN cells c USING (cell_hour,origin,destination,kind)
+    CROSS JOIN LATERAL (
+        SELECT 'origins'::text AS axis, e.origin AS departure, NULL::text AS arrival
+        UNION ALL
+        SELECT 'destinations', NULL, service FROM unnest(e.destination) service
+        WHERE $5::text IS NULL OR service = $5
+        UNION ALL
+        SELECT 'routes', e.origin, service FROM unnest(e.destination) service
+        WHERE $5::text IS NULL OR service = $5
+    ) flow
+    GROUP BY flow.axis, flow.departure, flow.arrival
+), flow_json AS (
+    SELECT jsonb_agg(to_jsonb(f) ORDER BY received DESC NULLS LAST, departure, arrival) AS rows
+    FROM flow_counts f
 )
+
 SELECT to_char(start,'YYYY-MM-DD HH24:MI') AS bucket,kind,received,open,completed,staff,
        coalesce(volume_ok,false) AS volume_ok,coalesce(perf_ok,false) AS perf_ok,
-       average_minutes,median_minutes,p90_minutes,assignment_minutes,total_minutes,instruction_minutes
+       average_minutes,median_minutes,p90_minutes,assignment_minutes,total_minutes,instruction_minutes,
+       CASE WHEN start IS NULL AND kind IS NULL THEN (SELECT rows FROM flow_json) END AS flows
 FROM report WHERE received>0 ORDER BY start NULLS FIRST,kind NULLS FIRST
