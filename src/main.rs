@@ -1074,7 +1074,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"application":"ChatPorter","environment":"recette"})) }),
         )
         .route("/api/me", get(me))
+        .route("/api/admin/access", get(admin::access))
         .route("/api/admin/users", get(admin::users))
+        .route("/api/admin/users/{id}/missions", get(admin::missions))
         .route("/api/admin/roles", post(admin::role))
         .route("/api/admin/audit", get(admin::audit))
         .route("/api/admin/accounts", post(admin::account))

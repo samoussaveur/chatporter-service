@@ -48,7 +48,9 @@ Types de demande disponibles : transfert inter-service, prélèvement, matériel
 | POST /api/requests/{id}/messages | Participer aux échanges d’une demande active. |
 | GET /api/archives | Consulter les archives, par jour, semaine, mois ou année. |
 | GET /api/directory, GET /api/staff, GET ou POST /api/contacts | Annuaire, personnel et contacts. |
-| GET /api/admin/users, /api/admin/audit, /api/admin/overview | Comptes, audit et état pour l’administration. |
+| GET /api/admin/access | Vérification de l’accès administrateur. |
+| GET /api/admin/users, /api/admin/users/{id}/missions | Comptes filtrés avant pagination et références des missions actives affectées. |
+| GET /api/admin/audit, /api/admin/overview | Journal filtrable et contrôles d’état horodatés. |
 | POST /api/admin/roles, /api/admin/accounts | Gérer les rôles et comptes avec les droits Admin. |
 
 Les mutations des demandes utilisent des clés d’idempotence et, pour les transitions, la version attendue de la demande. Les deux confirmations de suppression passent par les routes delete-prepare et delete-confirm sous /api/requests/{id}.
@@ -112,3 +114,10 @@ to the report total. Disclosure cells partition requests by their distinct
 set of destination services.
 
 Pour une instance interne, configurer la [politique de salons privés Matrix](deployment/synapse/README.md).
+
+
+### Console et indicateurs
+
+Les comptes se filtrent par recherche, rôle et état. La liste locale marque l’état Matrix comme inconnu si la gestion Synapse est indisponible faute de configuration. Le journal unifie les changements de rôle et les opérations sur les comptes, avec filtres par période, action, compte et résultat. Une action confirmée renvoie la référence de son événement.
+
+Le rapport d’activité agrège les départs, destinations et trajets. Une demande compte une seule fois dans la synthèse, puis une fois par service distinct dans la ventilation des destinations. Les règles de masquage s’appliquent aux flux et au CSV. Ajouter `compare=true` à l’export inclut la période précédente de même durée.

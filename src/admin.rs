@@ -15,10 +15,20 @@ async fn require_admin(app: &App, headers: &HeaderMap) -> Result<Actor, Error> {
     Ok(actor)
 }
 
+pub(super) async fn access(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Error> {
+    require_admin(&app, &headers).await?;
+    Ok(Json(json!({"allowed":true})))
+}
+
 #[derive(Deserialize)]
 pub(super) struct UsersQuery {
     q: Option<String>,
     offset: Option<i64>,
+    role: Option<String>,
+    state: Option<String>,
 }
 
 pub(super) async fn users(
@@ -29,44 +39,163 @@ pub(super) async fn users(
     let actor = require_admin(&app, &headers).await?;
     let server = actor.id.split_once(':').unwrap().1;
     let q = query.q.as_deref().unwrap_or("").trim();
-    if q.chars().count() > 100 {
-        return Err(bad("Recherche trop longue."));
+    let role = query.role.as_deref();
+    let state = query.state.as_deref();
+    if q.chars().count() > 100
+        || role.is_some_and(|r| !matches!(r, "standard" | "brancardier" | "regulateur" | "admin"))
+        || state.is_some_and(|s| !matches!(s, "active" | "disabled" | "locked" | "unknown"))
+    {
+        return Err(bad("Critères de recherche invalides."));
     }
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
-    if let Ok(token) = matrix_admin_token() {
-        let page = synapse_users(&app, &token, server, q, offset, true).await?;
-        let mut users = Vec::new();
-        for profile in page.0 {
-            let id = profile["id"].as_str().unwrap_or_default();
-            let role = sqlx::query_scalar::<_, String>("SELECT role FROM cp_users WHERE mxid=$1")
-                .bind(id)
-                .fetch_optional(&app.db)
-                .await?;
-            users.push(json!({"id":id,"name":profile["name"],"role":role.as_deref().unwrap_or("standard"),
-                "managed_role":role.is_some(),"deactivated":profile["deactivated"],"technical":profile["technical"]}));
-        }
-        return Ok(Json(
-            json!({"users":users,"has_more":page.1,"next_offset":page.2,"actor":actor.id,"identity_ready":true}),
-        ));
-    }
-
-    let rows = sqlx::query(
-        "SELECT mxid,name,role FROM cp_users
-         WHERE substring(mxid from position(':' in mxid)+1)=$1
-         AND (strpos(lower(mxid),lower($2))>0 OR strpos(lower(name),lower($2))>0 OR $2='')
-         ORDER BY lower(name),mxid LIMIT 51 OFFSET $3",
+    let matrix_token = matrix_admin_token().ok();
+    let identity_ready = matrix_token.is_some();
+    let (mut users, next_offset) = if let Some(token) = matrix_token {
+        let identifier = q.strip_prefix('@');
+        let exact_id = identifier.and_then(|id| id.split_once(':')).map(|_| q);
+        let search = identifier
+            .map(|id| id.split_once(':').map_or(id, |(local, _)| local))
+            .unwrap_or(q);
+        let filtered = role.is_some() || state.is_some() || exact_id.is_some();
+        let mut cursor = if filtered { 0 } else { offset };
+        let mut matched = Vec::new();
+        let mut skipped = 0;
+        let next_offset = loop {
+            let (profiles, _, next) =
+                synapse_users(&app, &token, server, search, cursor, true).await?;
+            let ids: Vec<_> = profiles.iter().filter_map(|p| p["id"].as_str()).collect();
+            let roles: std::collections::HashMap<String, String> =
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT mxid, role FROM cp_users WHERE mxid = ANY($1)",
+                )
+                .bind(&ids)
+                .fetch_all(&app.db)
+                .await?
+                .into_iter()
+                .collect();
+            for mut profile in profiles {
+                if exact_id.is_some_and(|id| {
+                    !profile["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case(id)
+                }) {
+                    continue;
+                }
+                let managed = roles.get(profile["id"].as_str().unwrap_or_default());
+                let profile_role = managed.map(String::as_str).unwrap_or("standard");
+                let profile_state = match (
+                    profile["deactivated"].as_bool(),
+                    profile["locked"].as_bool(),
+                ) {
+                    (_, Some(true)) => "locked",
+                    (Some(true), _) => "disabled",
+                    (Some(false), _) => "active",
+                    _ => "unknown",
+                };
+                if role.is_some_and(|r| r != profile_role)
+                    || state.is_some_and(|s| s != profile_state)
+                {
+                    continue;
+                }
+                if filtered && skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                profile["role"] = json!(profile_role);
+                profile["state"] = json!(profile_state);
+                profile["managed_role"] = json!(managed.is_some());
+                matched.push(profile);
+            }
+            if !filtered {
+                break next;
+            }
+            if matched.len() > 50 {
+                matched.truncate(50);
+                break Some(offset + 50);
+            }
+            match next {
+                Some(value) if value > cursor => cursor = value,
+                Some(_) => return Err(bad("Pagination Synapse invalide.")),
+                None => break None,
+            }
+        };
+        (matched, next_offset)
+    } else {
+        let rows = sqlx::query(
+            "SELECT mxid,name,role FROM cp_users
+             WHERE substring(mxid from position(':' in mxid)+1)=$1
+             AND (strpos(lower(mxid),lower($2))>0 OR strpos(lower(name),lower($2))>0 OR $2='')
+             AND ($4::text IS NULL OR role=$4)
+             AND ($5::text IS NULL OR $5='unknown')
+             ORDER BY lower(name),mxid LIMIT 51 OFFSET $3",
+        )
+        .bind(server)
+        .bind(q)
+        .bind(offset)
+        .bind(role)
+        .bind(state)
+        .fetch_all(&app.db)
+        .await?;
+        let users: Vec<_> = rows
+            .iter()
+            .take(50)
+            .map(|row| {
+                json!({
+                    "id":row.get::<String,_>("mxid"), "name":row.get::<String,_>("name"),
+                    "role":row.get::<String,_>("role"), "state":"unknown"
+                })
+            })
+            .collect();
+        (users, (rows.len() > 50).then_some(offset + 50))
+    };
+    let ids: Vec<_> = users.iter().filter_map(|u| u["id"].as_str()).collect();
+    let counts: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT assignment->>'assignee', count(*) FROM cp_requests
+             WHERE assignment->>'status'<>'archived' AND assignment->>'assignee'=ANY($1)
+             GROUP BY 1",
     )
-    .bind(server)
-    .bind(q)
-    .bind(offset)
+    .bind(&ids)
+    .fetch_all(&app.db)
+    .await?
+    .into_iter()
+    .collect();
+    for user in &mut users {
+        user["active_requests"] = json!(
+            counts
+                .get(user["id"].as_str().unwrap_or_default())
+                .copied()
+                .unwrap_or(0)
+        );
+    }
+    Ok(Json(
+        json!({"users":users,"has_more":next_offset.is_some(),"next_offset":next_offset,
+        "actor":actor.id,"identity_ready":identity_ready}),
+    ))
+}
+
+pub(super) async fn missions(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let actor = require_admin(&app, &headers).await?;
+    if id.split_once(':').map(|(_, domain)| domain)
+        != actor.id.split_once(':').map(|(_, domain)| domain)
+    {
+        return Err(bad("Compte hors établissement."));
+    }
+    let rows = sqlx::query(&format!(
+        "SELECT {REFERENCE_SQL} AS reference, assignment->>'status' AS status
+         FROM cp_requests r WHERE assignment->>'assignee'=$1
+         AND assignment->>'status'<>'archived' ORDER BY created_at DESC"
+    ))
+    .bind(id)
     .fetch_all(&app.db)
     .await?;
-    let users: Vec<_> = rows.iter().take(50).map(|row| json!({
-        "id":row.get::<String,_>("mxid"), "name":row.get::<String,_>("name"), "role":row.get::<String,_>("role")
-    })).collect();
-    Ok(Json(
-        json!({"users":users,"has_more":rows.len()>50,"actor":actor.id}),
-    ))
+    Ok(Json(json!({"requests":rows.iter().map(|r| json!({
+        "reference":r.get::<String,_>("reference"), "status":r.get::<String,_>("status")
+    })).collect::<Vec<_>>()})))
 }
 
 #[derive(Deserialize)]
@@ -94,6 +223,30 @@ pub(super) async fn role(
     if change.id == actor.id {
         return Err(conflict("Un autre Admin doit modifier votre rôle."));
     }
+    if let Ok(token) = matrix_admin_token() {
+        let response = app
+            .http
+            .get(matrix_admin_url(&app, "v2", Some(&change.id), None)?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| {
+                Error(
+                    StatusCode::BAD_GATEWAY,
+                    "État du compte Matrix non confirmé.".into(),
+                )
+            })?;
+        let profile: Value = response.json().await.map_err(|_| {
+            Error(
+                StatusCode::BAD_GATEWAY,
+                "État du compte Matrix illisible.".into(),
+            )
+        })?;
+        if profile["admin"].as_bool() != Some(false) {
+            return Err(conflict("Le rôle d’un compte technique est protégé."));
+        }
+    }
     let mut tx = app.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(4832719001)")
         .execute(&mut *tx)
@@ -120,29 +273,43 @@ pub(super) async fn role(
     if previous != change.expected_role {
         return Err(conflict("Le rôle a changé. Actualisez la fiche."));
     }
+    let mut event = None;
     if previous != change.role {
         sqlx::query("UPDATE cp_users SET role=$1 WHERE mxid=$2")
             .bind(&change.role)
             .bind(&change.id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "INSERT INTO cp_admin_audit(actor,target,previous_role,new_role) VALUES($1,$2,$3,$4)",
+        let event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO cp_admin_audit(actor,target,previous_role,new_role) VALUES($1,$2,$3,$4) RETURNING id",
         )
         .bind(&actor.id)
         .bind(&change.id)
         .bind(previous)
         .bind(&change.role)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        event = Some(format!("role-{event_id}"));
     }
     tx.commit().await?;
-    Ok(Json(json!({"role":change.role})))
+    Ok(Json(json!({"role":change.role,"event":event})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct AuditQuery {
+    from: Option<chrono::NaiveDate>,
+    to: Option<chrono::NaiveDate>,
+    action: Option<String>,
+    target: Option<String>,
+    outcome: Option<String>,
+    event: Option<String>,
+    offset: Option<i64>,
 }
 
 pub(super) async fn audit(
     State(app): State<App>,
     headers: HeaderMap,
+    Query(filter): Query<AuditQuery>,
 ) -> Result<Json<Value>, Error> {
     let actor = require_admin(&app, &headers).await?;
     let server = actor.id.split_once(':').unwrap().1;
@@ -150,8 +317,7 @@ pub(super) async fn audit(
         .bind(server).fetch_all(&app.db).await?;
     let operations = sqlx::query("SELECT actor,target,action,outcome,created_at FROM cp_account_operations WHERE substring(target from position(':' in target)+1)=$1 ORDER BY id DESC LIMIT 100")
         .bind(server).fetch_all(&app.db).await?;
-    Ok(Json(
-        json!({"account_events":operations.iter().map(|r|json!({
+    let mut response = json!({"account_events":operations.iter().map(|r|json!({
         "actor":r.get::<String,_>("actor"),"target":r.get::<String,_>("target"),
         "action":r.get::<String,_>("action"),"outcome":r.get::<String,_>("outcome"),
         "created_at":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at")
@@ -159,8 +325,43 @@ pub(super) async fn audit(
         "actor":r.get::<String,_>("actor"),"target":r.get::<String,_>("target"),
         "previous_role":r.get::<String,_>("previous_role"),"new_role":r.get::<String,_>("new_role"),
         "created_at":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at")
-    })).collect::<Vec<_>>()}),
-    ))
+    })).collect::<Vec<_>>()});
+    if filter
+        .from
+        .zip(filter.to)
+        .is_some_and(|(from, to)| from > to)
+    {
+        return Err(bad("Période du journal invalide."));
+    }
+    let offset = filter.offset.unwrap_or(0).clamp(0, 100_000);
+    let entries = sqlx::query_as::<_, (Value,)>(
+        "WITH events AS (
+            SELECT 'role-'||id AS event, actor,target,'role' AS action,'completed' AS outcome,
+                   previous_role,new_role,created_at FROM cp_admin_audit
+            UNION ALL
+            SELECT 'account-'||id,actor,target,action,outcome,NULL,NULL,created_at FROM cp_account_operations
+         )
+         SELECT to_jsonb(e) FROM events e
+         WHERE substring(target from position(':' in target)+1)=$1
+           AND ($2::date IS NULL OR created_at >= ($2::date::timestamp AT TIME ZONE 'Europe/Paris'))
+           AND ($3::date IS NULL OR created_at < (($3::date + 1)::timestamp AT TIME ZONE 'Europe/Paris'))
+           AND ($4::text IS NULL OR action=$4)
+           AND ($5::text IS NULL OR strpos(lower(target),lower($5))>0)
+           AND ($6::text IS NULL OR outcome=$6)
+           AND ($7::text IS NULL OR event=$7)
+         ORDER BY created_at DESC, event DESC LIMIT 51 OFFSET $8",
+    )
+    .bind(server).bind(filter.from).bind(filter.to).bind(filter.action).bind(filter.target)
+    .bind(filter.outcome).bind(filter.event).bind(offset).fetch_all(&app.db).await?;
+    response["has_more"] = json!(entries.len() > 50);
+    response["entries"] = json!(
+        entries
+            .into_iter()
+            .take(50)
+            .map(|(entry,)| entry)
+            .collect::<Vec<_>>()
+    );
+    Ok(Json(response))
 }
 
 async fn synapse_users(
@@ -216,7 +417,7 @@ async fn synapse_users(
             }
             Some(
                 json!({"id":id,"name":p["displayname"].as_str().unwrap_or(id),
-            "deactivated":p["deactivated"].as_bool().unwrap_or(true),
+            "deactivated":p["deactivated"].as_bool(), "locked":p["locked"].as_bool(),
             "technical":p["admin"].as_bool().unwrap_or(true)}),
             )
         })
@@ -509,7 +710,9 @@ pub(super) async fn account(
                 .into(),
         ));
     }
-    Ok(Json(json!({"status":"completed"})))
+    Ok(Json(
+        json!({"status":"completed", "event":format!("account-{audit_id}")}),
+    ))
 }
 
 pub(super) async fn overview(
@@ -521,8 +724,10 @@ pub(super) async fn overview(
         "SELECT assignment->>'status' AS status, count(*) AS total FROM cp_requests GROUP BY 1",
     )
     .fetch_all(&app.db)
-    .await?;
+    .await;
+    let database_ready = rows.is_ok();
     let counts: serde_json::Map<String, Value> = rows
+        .unwrap_or_default()
         .iter()
         .map(|row| {
             (
@@ -540,7 +745,9 @@ pub(super) async fn overview(
     Ok(Json(json!({
         "version":env!("CARGO_PKG_VERSION"),
         "matrix_ready":matrix_ready,
-        "database_ready":true,
+        "database_ready":database_ready,
+        "identity_ready":matrix_admin_token().is_ok(),
+        "checked_at":chrono::Utc::now(),
         "sih_connected":false,
         "requests":counts
     })))
