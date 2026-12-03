@@ -57,7 +57,7 @@ pub(super) async fn list(
     let bucket = if group == "flat" { "day" } else { group };
     if group != "flat" && query.period.is_none() {
         let rows = sqlx::query(&format!(
-            "{archived} SELECT period,count(*) AS total FROM periods GROUP BY period ORDER BY period DESC LIMIT 31 OFFSET $4"
+            "{archived} SELECT period,count(*) AS total,sum(count(*)) OVER ()::bigint AS match_count FROM periods GROUP BY period ORDER BY period DESC LIMIT 31 OFFSET $4"
         ))
         .bind(q).bind(bucket).bind(&creator).bind(offset)
         .bind(&filters.origin).bind(&filters.destination).bind(&filters.kinds)
@@ -73,10 +73,12 @@ pub(super) async fn list(
                 })
             })
             .collect();
-        return Ok(Json(json!({"groups":groups,"more":rows.len()>30})));
+        return Ok(Json(
+            json!({"groups":groups,"more":rows.len()>30,"total":rows.first().map_or(0, |row| row.get::<i64, _>("match_count"))}),
+        ));
     }
     let rows = sqlx::query(&format!(
-        "{archived} SELECT * FROM periods WHERE ($11::date IS NULL OR period=$11)
+        "{archived} SELECT *,count(*) OVER () AS match_count FROM periods WHERE ($11::date IS NULL OR period=$11)
          ORDER BY archived_at DESC,id LIMIT 31 OFFSET $4"
     ))
     .bind(q)
@@ -101,5 +103,7 @@ pub(super) async fn list(
             value
         })
         .collect();
-    Ok(Json(json!({"items":items,"more":rows.len()>30})))
+    Ok(Json(
+        json!({"items":items,"more":rows.len()>30,"total":rows.first().map_or(0, |row| row.get::<i64, _>("match_count"))}),
+    ))
 }

@@ -708,9 +708,16 @@ async fn list(
     );
     let offset = query.offset.unwrap_or(0).max(0);
     let filters = query.filters.validate()?;
-    let predicate = request_filters::predicate(8, "r.created_at");
+    let timestamp = if status == "archived" && (filters.from.is_some() || filters.to.is_some()) {
+        "COALESCE((SELECT e.created_at FROM cp_events e WHERE e.request_id=r.id
+                   AND e.kind='transition' AND e.content->'after'->>'status'='archived'
+                   ORDER BY e.id DESC LIMIT 1),r.updated_at)"
+    } else {
+        "r.created_at"
+    };
+    let predicate = request_filters::predicate(8, timestamp);
     let rows = sqlx::query(&format!(
-        "SELECT * FROM ({}) AS r
+        "SELECT r.*, count(*) OVER () AS match_count FROM ({}) AS r
          WHERE (
              (NOT $6 AND r.assignment->>'status'=$1) OR
              ($6 AND r.assignment->>'status'=ANY($5)
@@ -728,6 +735,7 @@ async fn list(
          {predicate}
          ORDER BY CASE WHEN $14 THEN r.data->>'appointment_date' END,
                   CASE WHEN $14 THEN r.data->>'appointment_time' END,
+                  CASE WHEN $15 THEN r.created_at END ASC,
                   r.created_at DESC,r.id LIMIT 101 OFFSET $3",
         select_requests()
     ))
@@ -745,6 +753,7 @@ async fn list(
     .bind(filters.from)
     .bind(filters.to)
     .bind(filters.by_appointment)
+    .bind(filters.oldest_first)
     .fetch_all(&app.db)
     .await?;
     let counts = sqlx::query(
@@ -774,6 +783,7 @@ async fn list(
     Ok(Json(json!({
         "items": rows.iter().take(100).map(row_json).collect::<Vec<_>>(),
         "more": rows.len() > 100,
+        "total": rows.first().map_or(0, |row| row.get::<i64, _>("match_count")),
         "counts": totals,
         "personal_counts": personal_counts
     })))
