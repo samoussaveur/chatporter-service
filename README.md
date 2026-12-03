@@ -1,123 +1,69 @@
-# ChatPorter service — alpha preview
+# Hporterchat Now · Service de brancardage
 
-Rust/Axum/PostgreSQL transport-request workflow for the [ChatPorter Flutter client](https://github.com/samoussaveur/chatporter-client).
-Matrix validates access tokens; trusted local roles authorize workflow actions.
-Database transactions, row locks and idempotency keys protect state changes.
-UUIDs remain technical identifiers. Public references use a global sequence
-and a Paris creation date: BR-HpC-001-22-09-2026, with no three-digit truncation.
-Sequence gaps are allowed. The second migration adds references to old requests
-without replacing their UUIDs or event histories.
+API Rust/Axum et PostgreSQL qui valide les sessions Matrix et gère le cycle des demandes de transport : création, affectation, mise en attente d’instruction, clôture, archives, rôles, audit et indicateurs d’activité.
 
-## Local development
+> **Alpha de démonstration. Ne branchez ni base de production, ni comptes réels, ni flux patient.**
 
-Use a dedicated PostgreSQL database and a Matrix test server. Set these locally:
+## Architecture
 
-- CHATPORTER_DATABASE_URL: PostgreSQL connection string.
-- CHATPORTER_MATRIX_URL: Matrix homeserver base URL.
-- CHATPORTER_PORT: local port, e.g. 8092 (8088 is deliberately excluded).
-- CHATPORTER_WEB_ORIGIN: exact frontend origin for CORS.
-- CHATPORTER_WEB_DIR: directory of the compiled frontend.
-- CHATPORTER_LISTEN_ADDR: bind address, defaults to loopback.
-- CHATPORTER_DIRECTORY_SERVER_NAME: Matrix server name for local directory and activity access.
-- CHATPORTER_SYNAPSE_ADMIN_TOKEN: optional server-side credential for account administration and Synapse directory access.
+[`chatporter-client`](https://github.com/samoussaveur/chatporter-client) appelle l’API de brancardage et communique séparément avec Matrix pour la messagerie. Le service vérifie l’identité auprès du serveur Matrix configuré. PostgreSQL conserve les demandes, échanges métier et événements. Les échanges d’une demande ne sont pas des messages Matrix chiffrés de bout en bout.
 
-Run `cargo run --locked` to start the service and `cargo test --locked` for the automated tests. Startup applies
-SQL migrations to the configured database; use a dedicated test database.
-cp_users roles must be managed by a trusted deployment administrator. There
-is no public endpoint that lets a client grant itself administrative rights.
+## Démarrer en recette
 
-The catalog is entirely synthetic: three invented demonstration entries.
-No real location catalog, institution, person, credentials, backup, runtime
-data or private document is included. Keep deployment catalogs private.
+1. Préparez une base PostgreSQL **dédiée à la recette** et un serveur Matrix/Synapse de test.
+2. Renseignez les variables d’environnement locales. Ne committez ni identifiants ni jetons.
+3. Démarrez le service. Au démarrage, les migrations s’appliquent à la base configurée.
+4. Vérifiez `/api/health`, puis testez la connexion et les rôles avec des comptes fictifs. L’endpoint de santé seul ne prouve pas que toutes les dépendances sont disponibles.
+5. Démarrez le client Flutter avec une URL d’API et une origine cohérentes.
 
-Request records and request exchanges are stored in PostgreSQL, not Matrix
-E2EE rooms. Real institutional identity integration, durable offline queues, transport notifications
-and production qualification remain outside this alpha preview.
+| Variable | Rôle |
+|---|---|
+| `CHATPORTER_DATABASE_URL` | Connexion à PostgreSQL de recette |
+| `CHATPORTER_MATRIX_URL` | URL du serveur Matrix de test |
+| `CHATPORTER_WEB_ORIGIN` | Origine exacte du client web |
+| `CHATPORTER_PORT` | Port d’écoute de recette, par exemple `8092`. Ne pas utiliser `8088`. |
+| `CHATPORTER_LISTEN_ADDR` | Adresse d’écoute, `127.0.0.1` par défaut |
+| `CHATPORTER_WEB_DIR` | Répertoire du client web compilé, si l’API le sert |
+| `CHATPORTER_DIRECTORY_SERVER_NAME` | Serveur Matrix local utilisé par l’annuaire et les rapports |
+| `CHATPORTER_SYNAPSE_ADMIN_TOKEN` | Jeton optionnel d’administration Synapse, uniquement côté serveur |
 
-## Demandes et API
+```bash
+CHATPORTER_PORT=8092 cargo run --locked
+# Depuis un autre terminal :
+curl -fsS http://127.0.0.1:8092/api/health
+```
 
-Types de demande disponibles : transfert inter-service, prélèvement, matériel médical et aide au transfert. L’identification patient reste obligatoire pour les deux types de transfert. Elle est facultative pour les prélèvements et le matériel. Une demande de prélèvement peut enregistrer des destinations supplémentaires ordonnées. Les demandes historiques à destination unique restent lisibles avec le même format.
+## API et parcours
 
-| API | Rôle |
-| --- | --- |
-| GET /api/health | Vérifier la disponibilité du service. |
-| GET /api/me | Lire le rôle du compte Matrix connecté. |
-| GET, POST /api/requests | Lire et créer les demandes. |
-| GET /api/requests/{id} | Lire la demande, ses échanges et le nom du créateur (creator_name). |
-| POST /api/requests/{id}/actions | Affecter, désaffecter, mettre en attente, reprendre, clôturer ou rouvrir selon le rôle et l’état. |
-| POST /api/requests/{id}/messages | Participer aux échanges d’une demande active. |
-| GET /api/archives | Consulter les archives, par jour, semaine, mois ou année. |
-| GET /api/directory, GET /api/staff, GET ou POST /api/contacts | Annuaire, personnel et contacts. |
-| GET /api/admin/access | Vérification de l’accès administrateur. |
-| GET /api/admin/users, /api/admin/users/{id}/missions | Comptes filtrés avant pagination et références des missions actives affectées. |
-| GET /api/admin/audit, /api/admin/overview | Journal filtrable et contrôles d’état horodatés. |
-| POST /api/admin/roles, /api/admin/accounts | Gérer les rôles et comptes avec les droits Admin. |
+| Routes | Utilité |
+|---|---|
+| `/api/me`, `/api/directory`, `/api/contacts` | Session, annuaire et contacts |
+| `/api/requests`, `/api/requests/{id}`, `/api/archives` | Création, consultation et historique |
+| `/api/requests/{id}/actions`, `/api/requests/{id}/messages` | Transitions et échanges métier |
+| `/api/activity`, `/api/activity/export.csv`, `/api/admin/…` | Rapports et administration selon les droits |
 
-Les mutations des demandes utilisent des clés d’idempotence et, pour les transitions, la version attendue de la demande. Les deux confirmations de suppression passent par les routes delete-prepare et delete-confirm sous /api/requests/{id}.
+Les filtres `origin` et `destination` acceptent des identifiants de services séparés par des virgules. Le résultat expose un `total` filtré sur les demandes et les archives. Sur la liste des demandes, `counts` désigne des compteurs par état, distincts du total filtré. `sort=appointment` exige `timing=scheduled` ; `sort=oldest` permet le tri ancien d’abord.
 
-### Portée et critères de recherche
+Dans l’alpha, la visibilité des demandes est plus large que les droits de modification. Elle doit être resserrée et validée avant tout usage avec des données patient. Les adaptateurs HL7 v2.6 et FHIR R4 ne constituent pas une intégration SIH déployée. Voir [Interopérabilité](INTEROPERABILITE.md) et [politique des salons Synapse](deployment/synapse/README.md).
 
-GET /api/requests avec status=mine utilise le compte de la session. Un compte standard retrouve ses créations. Les gestionnaires retrouvent leurs créations et leurs affectations actives sans doublon. Le paramètre states accepte une liste d’états séparés par des virgules. Les archives personnelles utilisent mine=true sur GET /api/archives et restent limitées aux créations du compte.
+## Contrat métier et administration
 
-Les deux routes de liste acceptent origin, destination, kinds, timing, from et to. Les lieux utilisent les identifiants de service du catalogue. Destination couvre aussi les destinations supplémentaires. kinds est une liste de types séparés par des virgules. Les dates inclusives s’appliquent en heure de Paris, sur la création des demandes actives et la clôture des archives. Sur GET /api/requests, sort=appointment est disponible avec timing=scheduled. Le filtrage précède la pagination.
+- Les transferts inter-service et demandes d’aide au transfert exigent une identification patient fictive en recette. Elle est facultative pour les prélèvements et le matériel. Dans un prélèvement multi-destinations, `destination` reste la première étape et `additional_destinations` fournit les étapes suivantes dans l’ordre.
+- Les UUID restent des identifiants techniques. La référence lisible combine un compteur global et la date de création à Paris (par exemple `BR-HpC-001-22-09-2026`). Le compteur peut présenter des sauts.
+- Les écritures utilisent des clés d’idempotence. Les transitions vérifient aussi la version attendue. La suppression est réservée aux rôles autorisés, avec deux confirmations et un événement d’audit minimal.
+- `status=mine` concerne les créations et, pour les gestionnaires, les affectations actives. `mine=true` dans les archives ne retient que les créations. Ces filtres ne remplacent pas un contrôle d’accès. Les dates de filtre sont inclusives, en heure de Paris ; le filtrage précède la pagination.
+- L’administration des comptes Synapse nécessite une configuration dédiée. Gardez les routes d’administration Synapse privées et confiez les habilitations métier à un administrateur de confiance. La désactivation conserve l’historique ; elle n’efface pas définitivement une identité.
+- Les rapports réservés aux administrateurs et régulateurs agrègent les volumes et les délais en heure de Paris. Les petits groupes sont masqués dans l’interface et le CSV. Une demande multi-destinations ne compte qu’une fois dans le total, mais apparaît dans la ventilation de chaque service distinct.
 
-## Annuaire, contacts et interopérabilité
+## Vérifier
 
-The authenticated personnel directory includes authorized local accounts even when
-offline. Configure CHATPORTER_DIRECTORY_SERVER_NAME with the Matrix server name.
-Personal contacts use Matrix account data when the client enables the ChatPorter
-fallback. Administrators and regulators may delete a request in any state after two confirmations;
-the server binds a short-lived challenge to the actor, request and version, retains
-a minimal deletion audit and prevents retry resurrection. Migration 0003 is additive.
+```bash
+cargo test --locked
+cargo build --locked
+```
 
-The HL7 v2.6 / FHIR R4 4.0.1 library extracts a synthetic patient/encounter/location
-context. It is not wired to a live clinical system or the request form. No automatic
-synchronization, XML, MLLP, persistence or full profile conformance is claimed.
-See [INTEROPERABILITE.md](INTEROPERABILITE.md) for the accepted subset and limits.
+Les tests d’intégration de recette doivent viser des services isolés. Pour signaler un problème, fournissez le SHA, l’environnement et des exemples fictifs, sans jeton ni identité patient.
 
-License: AGPL-3.0, consistent with the Twake-based contribution.
+## Licence
 
-## Administration and staff directory
-
-Set CHATPORTER_DIRECTORY_SERVER_NAME and, for account lifecycle and the staff
-directory, supply CHATPORTER_SYNAPSE_ADMIN_TOKEN through private server-side
-configuration. Use a dedicated Synapse server for one institution. Keep its
-administrative endpoints private. The role of a ChatPorter admin does not
-grant direct Synapse administration rights. Account changes and role changes
-are audited. Deactivation preserves business history, and permanent identity
-erasure is not implemented. Migrations 0004 and 0005 are additive.
-
-## Activity reports
-
-Authenticated administrators and regulators of the configured Matrix server
-can use `GET /api/activity/options`, `GET /api/activity` and
-`GET /api/activity/export.csv`. Reports take inclusive `from` and `to` dates
-and a `scale` (hour, day, week, month or year). Optional `origin`,
-`destination` and `kind` parameters filter the request cohort. Dates are
-grouped in Europe/Paris time. The hourly view supports up to 7 days and
-the daily view up to 93 days. Weekly, monthly and yearly views support
-up to two years. Completion metrics follow the requests created in the
-selected period. Open workload is measured when the report is generated.
-
-Reports and CSV expose aggregates only. A fixed Paris hour/origin/destination-set/type
-cell needs at least ten requests for volume to be reported. Outcome and timing
-metrics also require at least ten eligible completed requests and three
-distinct contributors for both assignment and closure. Groups that contain a
-suppressed cell inherit its suppression.
-
-
-Specimen requests can provide an ordered `additional_destinations` list.
-Each entry includes `name` and may carry a catalog `location`. The original
-`destination` is still required and remains the first stop. Destination
-filters match any structured destination, while each request contributes once
-to the report total. Disclosure cells partition requests by their distinct
-set of destination services.
-
-Pour une instance interne, configurer la [politique de salons privés Matrix](deployment/synapse/README.md).
-
-
-### Console et indicateurs
-
-Les comptes se filtrent par recherche, rôle et état. La liste locale marque l’état Matrix comme inconnu si la gestion Synapse est indisponible faute de configuration. Le journal unifie les changements de rôle et les opérations sur les comptes, avec filtres par période, action, compte et résultat. Une action confirmée renvoie la référence de son événement.
-
-Le rapport d’activité agrège les départs, destinations et trajets. Une demande compte une seule fois dans la synthèse, puis une fois par service distinct dans la ventilation des destinations. Les règles de masquage s’appliquent aux flux et au CSV. Ajouter `compare=true` à l’export inclut la période précédente de même durée.
+[AGPL-3.0](LICENSE).
