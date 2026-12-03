@@ -121,3 +121,5 @@ Pour une instance interne, configurer la [politique de salons privés Matrix](de
 Les comptes se filtrent par recherche, rôle et état. La liste locale marque l’état Matrix comme inconnu si la gestion Synapse est indisponible faute de configuration. Le journal unifie les changements de rôle et les opérations sur les comptes, avec filtres par période, action, compte et résultat. Une action confirmée renvoie la référence de son événement.
 
 Le rapport d’activité agrège les départs, destinations et trajets. Une demande compte une seule fois dans la synthèse, puis une fois par service distinct dans la ventilation des destinations. Les règles de masquage s’appliquent aux flux et au CSV. Ajouter `compare=true` à l’export inclut la période précédente de même durée.
+
+Les profils professionnels se lisent via `GET /api/professional-profiles/{id}` dans le même établissement. Les Admins les modifient avec `POST /api/admin/users/{id}/professional-profile` ou renseignent `job_title` et `service_name` à la création d’un compte. La migration additive 0006 ajoute les champs facultatifs et le journal.

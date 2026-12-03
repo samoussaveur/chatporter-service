@@ -160,7 +160,19 @@ pub(super) async fn users(
     .await?
     .into_iter()
     .collect();
+    let profiles: std::collections::HashMap<String, Value> = sqlx::query_as::<_, (String, Value)>(
+        "SELECT mxid, jsonb_build_object('job_title',job_title,'service_name',service_name)
+             FROM cp_users WHERE mxid=ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&app.db)
+    .await?
+    .into_iter()
+    .collect();
     for user in &mut users {
+        if let Some(profile) = user["id"].as_str().and_then(|id| profiles.get(id)) {
+            user["professional_profile"] = profile.clone();
+        }
         user["active_requests"] = json!(
             counts
                 .get(user["id"].as_str().unwrap_or_default())
@@ -172,6 +184,100 @@ pub(super) async fn users(
         json!({"users":users,"has_more":next_offset.is_some(),"next_offset":next_offset,
         "actor":actor.id,"identity_ready":identity_ready}),
     ))
+}
+
+fn same_establishment(app: &App, id: &str) -> bool {
+    app.directory_server.as_deref().is_some_and(|server| {
+        id.strip_prefix('@')
+            .and_then(|id| id.split_once(':'))
+            .is_some_and(|(local, domain)| !local.is_empty() && domain == server)
+    })
+}
+
+pub(super) async fn professional_profile(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let actor = identity(&app, &headers).await?;
+    if !same_establishment(&app, &actor.id) || !same_establishment(&app, &id) {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Profil réservé à l’établissement.".into(),
+        ));
+    }
+    let profile = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('job_title',job_title,'service_name',service_name)
+         FROM cp_users WHERE mxid=$1",
+    )
+    .bind(id)
+    .fetch_optional(&app.db)
+    .await?;
+    Ok(Json(profile.unwrap_or_else(|| json!({}))))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProfessionalProfileChange {
+    job_title: String,
+    service_name: String,
+}
+
+pub(super) async fn update_professional_profile(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(change): Json<ProfessionalProfileChange>,
+) -> Result<Json<Value>, Error> {
+    let actor = require_admin(&app, &headers).await?;
+    if !same_establishment(&app, &id) {
+        return Err(bad("Compte hors établissement."));
+    }
+    let job = profile_field(&change.job_title)?;
+    let service = profile_field(&change.service_name)?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(4832719001)")
+        .execute(&mut *tx)
+        .await?;
+    let role = sqlx::query_scalar::<_, String>("SELECT role FROM cp_users WHERE mxid=$1")
+        .bind(&actor.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if role.as_deref() != Some("admin") {
+        return Err(Error(StatusCode::FORBIDDEN, "Votre rôle a changé.".into()));
+    }
+    let updated = sqlx::query("UPDATE cp_users SET job_title=$2, service_name=$3 WHERE mxid=$1")
+        .bind(&id)
+        .bind(job)
+        .bind(service)
+        .execute(&mut *tx)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            "Compte ChatPorter introuvable.".into(),
+        ));
+    }
+    let event: i64 = sqlx::query_scalar(
+        "INSERT INTO cp_professional_profile_audit(actor,target) VALUES($1,$2) RETURNING id",
+    )
+    .bind(&actor.id)
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"job_title":job,"service_name":service,"event":format!("profile-{event}")}),
+    ))
+}
+
+fn profile_field(value: &str) -> Result<Option<&str>, Error> {
+    let value = value.trim();
+    if value.chars().count() > 100 || value.chars().any(char::is_control) {
+        return Err(bad(
+            "Le poste et le service doivent tenir sur une ligne de 100 caractères.",
+        ));
+    }
+    Ok((!value.is_empty()).then_some(value))
 }
 
 pub(super) async fn missions(
@@ -340,6 +446,9 @@ pub(super) async fn audit(
                    previous_role,new_role,created_at FROM cp_admin_audit
             UNION ALL
             SELECT 'account-'||id,actor,target,action,outcome,NULL,NULL,created_at FROM cp_account_operations
+            UNION ALL
+            SELECT 'profile-'||id,actor,target,'professional_profile','completed',NULL,NULL,created_at
+            FROM cp_professional_profile_audit
          )
          SELECT to_jsonb(e) FROM events e
          WHERE substring(target from position(':' in target)+1)=$1
@@ -480,6 +589,8 @@ pub(super) struct AccountChange {
     action: String,
     name: Option<String>,
     password: Option<String>,
+    job_title: Option<String>,
+    service_name: Option<String>,
 }
 
 fn matrix_admin_url(
@@ -543,6 +654,14 @@ pub(super) async fn account(
     ) {
         return Err(bad("Action de compte inconnue."));
     }
+    let (job, service) = if change.action == "create" {
+        (
+            profile_field(change.job_title.as_deref().unwrap_or_default())?,
+            profile_field(change.service_name.as_deref().unwrap_or_default())?,
+        )
+    } else {
+        (None, None)
+    };
     let name = change.name.as_deref().unwrap_or("").trim();
     if matches!(change.action.as_str(), "create" | "rename")
         && (name.is_empty() || name.chars().count() > 100)
@@ -689,7 +808,11 @@ pub(super) async fn account(
         .send()
         .await
         .is_ok_and(|r| r.status().is_success());
-    if confirmed && matches!(change.action.as_str(), "create" | "rename") {
+    if confirmed && change.action == "create" {
+        sqlx::query("INSERT INTO cp_users(mxid,name,role,job_title,service_name) VALUES($1,$2,'standard',$3,$4)
+                     ON CONFLICT(mxid) DO UPDATE SET name=excluded.name,job_title=excluded.job_title,service_name=excluded.service_name")
+            .bind(&change.id).bind(name).bind(job).bind(service).execute(&mut *tx).await?;
+    } else if confirmed && change.action == "rename" {
         sqlx::query("INSERT INTO cp_users(mxid,name,role) VALUES($1,$2,'standard') ON CONFLICT(mxid) DO UPDATE SET name=excluded.name")
             .bind(&change.id).bind(name).execute(&mut *tx).await?;
     }
