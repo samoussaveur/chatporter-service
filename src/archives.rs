@@ -31,19 +31,14 @@ pub(super) async fn list(
     // Historical closed rows without retained events use their last update.
     // Archived rows cannot receive messages or other edits until reopened.
     let filters = query.filters.validate()?;
-    let predicate = request_filters::predicate(5, "COALESCE(e.created_at,r.updated_at)");
+    let predicate = request_filters::predicate(5, "r.archived_at");
     let archived = format!(
         "WITH archived AS (
-            SELECT r.*, COALESCE(e.created_at,r.updated_at) AS archived_at
+            SELECT r.*
             FROM ({}) r
-            LEFT JOIN LATERAL (
-                SELECT created_at FROM cp_events
-                WHERE request_id=r.id AND kind='transition' AND content->'after'->>'status'='archived'
-                ORDER BY id DESC LIMIT 1
-            ) e ON true
             WHERE r.assignment->>'status'='archived'
               AND ($3::text IS NULL OR r.creator=$3)
-              AND (strpos(lower(concat_ws(' ',r.data->>'last_name',r.data->>'first_name',
+              AND ($1='' OR strpos(lower(concat_ws(' ',r.data->>'last_name',r.data->>'first_name',
                   r.data->>'origin',r.data->>'destination',r.reference,r.id::text)), lower($1))>0
                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place
                              WHERE strpos(lower(place->>'name'),lower($1))>0))
@@ -78,7 +73,14 @@ pub(super) async fn list(
         ));
     }
     let rows = sqlx::query(&format!(
-        "{archived} SELECT *,count(*) OVER () AS match_count FROM periods WHERE ($11::date IS NULL OR period=$11)
+        "{archived} SELECT *,count(*) OVER () AS match_count FROM periods WHERE ($11::date IS NULL OR (
+            date_trunc($2, $11::date::timestamp)::date = $11
+            AND archived_at >= ($11::date::timestamp AT TIME ZONE 'Europe/Paris')
+            AND archived_at < (($11::date::timestamp + CASE $2
+                WHEN 'week' THEN interval '1 week'
+                WHEN 'month' THEN interval '1 month'
+                WHEN 'year' THEN interval '1 year'
+                ELSE interval '1 day' END) AT TIME ZONE 'Europe/Paris')))
          ORDER BY archived_at DESC,id LIMIT 31 OFFSET $4"
     ))
     .bind(q)

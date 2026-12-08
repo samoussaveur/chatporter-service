@@ -123,3 +123,9 @@ Les comptes se filtrent par recherche, rôle et état. La liste locale marque l�
 Le rapport d’activité agrège les départs, destinations et trajets. Une demande compte une seule fois dans la synthèse, puis une fois par service distinct dans la ventilation des destinations. Les règles de masquage s’appliquent aux flux et au CSV. Ajouter `compare=true` à l’export inclut la période précédente de même durée.
 
 Les profils professionnels se lisent via `GET /api/professional-profiles/{id}` dans le même établissement. Les Admins les modifient avec `POST /api/admin/users/{id}/professional-profile` ou renseignent `job_title` et `service_name` à la création d’un compte. La migration additive 0006 ajoute les champs facultatifs et le journal.
+
+## Support et signalements
+
+Le service expose les tickets du Centre de support, ses quatre statuts, ses incidents liés et les pièces jointes privées. La consultation invitée se fait par référence et code privé, sans compte Matrix. Les notifications e-mail facultatives nécessitent un transport Sendmail configuré. Le traitement des images requiert FFmpeg disponible à `/usr/bin/ffmpeg`. Pour les uploads, la passerelle doit accepter environ 11 Mio de JSON sur `/api/support/attachments/stage`. La limite de la pièce jointe reste 8 Mio.
+
+La migration 0012 remplit et indexe la date de clôture des archives de brancardage. La route de liste accepte `include_metrics=false` pour une page légère et `summary_only=true` pour les compteurs. Sans ces options, le format historique reste disponible.

@@ -2,6 +2,8 @@ mod activity;
 mod admin;
 mod archives;
 mod request_filters;
+mod support;
+mod support_mail;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -654,6 +656,8 @@ struct Listing {
     states: Option<String>,
     q: Option<String>,
     offset: Option<i64>,
+    include_metrics: Option<bool>,
+    summary_only: Option<bool>,
     #[serde(flatten)]
     filters: request_filters::RequestFilters,
 }
@@ -708,16 +712,31 @@ async fn list(
     );
     let offset = query.offset.unwrap_or(0).max(0);
     let filters = query.filters.validate()?;
-    let timestamp = if status == "archived" && (filters.from.is_some() || filters.to.is_some()) {
-        "COALESCE((SELECT e.created_at FROM cp_events e WHERE e.request_id=r.id
-                   AND e.kind='transition' AND e.content->'after'->>'status'='archived'
-                   ORDER BY e.id DESC LIMIT 1),r.updated_at)"
+    let include_metrics = query.include_metrics.unwrap_or(true);
+    let summary_only = query.summary_only.unwrap_or(false);
+    let timestamp = if status == "archived" {
+        "r.archived_at"
     } else {
         "r.created_at"
     };
+    let match_count = if include_metrics {
+        ", count(*) OVER () AS match_count"
+    } else {
+        ""
+    };
+    let order = if filters.by_appointment {
+        "r.data->>'appointment_date', r.data->>'appointment_time', r.created_at DESC, r.id"
+    } else if filters.oldest_first {
+        "r.created_at ASC, r.id"
+    } else {
+        "r.created_at DESC, r.id"
+    };
     let predicate = request_filters::predicate(8, timestamp);
-    let rows = sqlx::query(&format!(
-        "SELECT r.*, count(*) OVER () AS match_count FROM ({}) AS r
+    let rows = if summary_only {
+        Vec::new()
+    } else {
+        sqlx::query(&format!(
+        "SELECT r.*{match_count} FROM ({}) AS r
          WHERE (
              (NOT $6 AND r.assignment->>'status'=$1) OR
              ($6 AND r.assignment->>'status'=ANY($5)
@@ -726,17 +745,14 @@ async fn list(
                        AND r.assignment->>'assignee'=$4)))
          )
            AND (
-               r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2
+               $2 = '%%' OR r.data->>'last_name' ILIKE $2 OR r.data->>'first_name' ILIKE $2
                OR r.data->>'origin' ILIKE $2 OR r.data->>'destination' ILIKE $2
                OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.data->'additional_destinations') AS place
                           WHERE place->>'name' ILIKE $2)
                OR r.id::text ILIKE $2 OR r.reference ILIKE $2
            )
          {predicate}
-         ORDER BY CASE WHEN $14 THEN r.data->>'appointment_date' END,
-                  CASE WHEN $14 THEN r.data->>'appointment_time' END,
-                  CASE WHEN $15 THEN r.created_at END ASC,
-                  r.created_at DESC,r.id LIMIT 101 OFFSET $3",
+         ORDER BY {order} LIMIT 101 OFFSET $3",
         select_requests()
     ))
     .bind(&status)
@@ -752,10 +768,16 @@ async fn list(
     .bind(&filters.timing)
     .bind(filters.from)
     .bind(filters.to)
-    .bind(filters.by_appointment)
-    .bind(filters.oldest_first)
     .fetch_all(&app.db)
-    .await?;
+    .await?
+    };
+    let mut result = json!({
+        "items": rows.iter().take(100).map(row_json).collect::<Vec<_>>(),
+        "more": rows.len() > 100
+    });
+    if !include_metrics {
+        return Ok(Json(result));
+    }
     let counts = sqlx::query(
         "SELECT assignment->>'status' AS status, count(*) AS count,
                 count(*) FILTER (WHERE creator=$1 OR ($2
@@ -780,13 +802,15 @@ async fn list(
         totals.insert(status, json!(row.get::<i64, _>("count")));
     }
     totals.insert("mine".into(), json!(own_active));
-    Ok(Json(json!({
-        "items": rows.iter().take(100).map(row_json).collect::<Vec<_>>(),
-        "more": rows.len() > 100,
-        "total": rows.first().map_or(0, |row| row.get::<i64, _>("match_count")),
-        "counts": totals,
-        "personal_counts": personal_counts
-    })))
+    if !summary_only {
+        result["total"] = json!(
+            rows.first()
+                .map_or(0, |row| row.get::<i64, _>("match_count"))
+        );
+    }
+    result["counts"] = json!(totals);
+    result["personal_counts"] = json!(personal_counts);
+    Ok(Json(result))
 }
 async fn get_detail(
     State(app): State<App>,
@@ -1038,7 +1062,8 @@ async fn delete_confirm(
 async fn isolation_headers(mut response: Response) -> Response {
     response
         .headers_mut()
-        .insert("cache-control", "no-cache".parse().unwrap());
+        .entry("cache-control")
+        .or_insert(axum::http::HeaderValue::from_static("no-cache"));
     response
         .headers_mut()
         .insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
@@ -1075,6 +1100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directory_server: env::var("CHATPORTER_DIRECTORY_SERVER_NAME").ok(),
         contacts_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
+    support_mail::start(app.db.clone());
+    support::start_cleanup(app.db.clone());
     let origin = env::var("CHATPORTER_WEB_ORIGIN")
         .unwrap_or_else(|_| "http://127.0.0.1:8090".into())
         .parse::<axum::http::HeaderValue>()?;
@@ -1112,6 +1139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/requests/{id}/delete-prepare", post(delete_prepare))
         .route("/api/requests/{id}/delete-confirm", post(delete_confirm))
         .route("/api/requests/{id}/messages", post(message))
+        .merge(support::routes())
         .with_state(app)
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
         .layer(
@@ -1132,7 +1160,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind((listen_addr, port)).await?;
     eprintln!("ChatPorter recette : http://127.0.0.1:{port} ; aucune donnée réelle");
-    axum::serve(listener, routes).await?;
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
